@@ -138,6 +138,14 @@
         "data": {
           "energytalk_token": "Session token"
         }
+      },
+      "busan_sms": {
+        "title": "Verify by text message",
+        "description": "Enter the six digits within three minutes, or select resend.",
+        "data": {
+          "otp": "Verification code",
+          "resend": "Resend code"
+        }
       }
     },
     "error": {
@@ -149,13 +157,17 @@
       "consent_required": "필수 약관에 동의해 주세요.",
       "invalid_identity": "휴대폰 가입자 정보를 확인해 주세요.",
       "invalid_otp": "문자 인증번호를 확인해 주세요.",
-      "invalid_tariff": "지원되는 주택용 요금 유형과 지역을 선택하세요."
+      "invalid_tariff": "지원되는 주택용 요금 유형과 지역을 선택하세요.",
+      "sms_code_expired": "Code expired. Select resend.",
+      "sms_resend_failed": "Could not resend the code.",
+      "sms_busy": "Another SMS request is in progress."
     },
     "abort": {
       "no_contracts": "연결된 계약이 없습니다. 선택한 도시가스 공급사 홈페이지에서 계약 연결을 확인하세요.",
       "already_configured": "이미 등록한 계정입니다. 기존 통합의 설정을 사용하세요.",
       "wrong_account": "기존 계약과 다른 계정입니다.",
-      "reauth_successful": "재인증을 완료했습니다."
+      "reauth_successful": "재인증을 완료했습니다.",
+      "sms_session_expired": "Session expired. Start again."
     },
     "progress": {
       "login": "선택한 도시가스 공급사에 로그인하고 연결된 계약을 확인하는 중입니다. 완료되면 자동으로 다음 단계로 이동합니다. 이 단계에서는 고지서 전체 이력을 내려받지 않습니다."

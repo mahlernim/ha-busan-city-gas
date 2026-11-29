@@ -21,6 +21,10 @@ class AuthenticationError(GasError):
     pass
 
 
+class SmsRequired(AuthenticationError):
+    pass
+
+
 class ConnectionError(GasError):
     pass
 
@@ -312,6 +316,7 @@ class PortalClient:
         self.tariff_region = tariff_region
         self.tariff_profile = tariff_profile or default_profile(self.provider)
         self.authenticated = False
+        self.on_session_expired = None
         self.lock = asyncio.Lock()
         self.history_errors: dict[str, list[str]] = {}
 
@@ -325,6 +330,8 @@ class PortalClient:
                 timeout=aiohttp.ClientTimeout(total=25),
                 headers={"Referer": BASE_URL + f"/{self.provider.path}/main/index.do"},
             ) as response:
+                if self.provider.id == "busan" and response.status == 401:
+                    raise AuthenticationError("reauth_required")
                 if response.status in (301, 302, 303, 307, 308):
                     raise AuthenticationError("reauth_required")
                 response.raise_for_status()
@@ -350,13 +357,38 @@ class PortalClient:
             result = json.loads(text)
         except ValueError:
             raise GasError("login_schema_changed") from None
+        if not isinstance(result, dict):
+            raise GasError("login_schema_changed")
         if result.get("errCd") != "S":
             raise AuthenticationError("invalid_auth")
+        if self.provider.id == "busan" and result.get("confirmYn") != "N":
+            raise SmsRequired("sms_required")
         self.authenticated = True
+
+    async def sms(self, code: str | None) -> None:
+        """Continue the user-initiated Busan challenge in its original cookie jar."""
+        if code is not None and not re.fullmatch(r"[0-9]{6}", code):
+            raise GasError("invalid_otp")
+        action = "sendConfirmSms" if code is None else "confirmSms"
+        body = await self._request(
+            f"/busan/login/{action}.do", {} if code is None else {"confirm_sms": code}
+        )
+        try:
+            result = json.loads(body)
+        except ValueError:
+            raise GasError("login_schema_changed") from None
+        status = str(result.get("code")) if isinstance(result, dict) else ""
+        if status == "999":
+            raise AuthenticationError("sms_session_expired")
+        if status != "200":
+            raise GasError("sms_resend_failed" if code is None else "invalid_otp")
+        self.authenticated = code is not None
 
     async def read(self, path: str, data: dict | None = None) -> str:
         async with self.lock:
             if not self.authenticated:
+                if self.provider.id == "busan":
+                    raise AuthenticationError("reauth_required")
                 await self.login()
             try:
                 text = await self._request(path, data)
@@ -364,6 +396,11 @@ class PortalClient:
                     document(text)
                 return text
             except AuthenticationError:
+                if self.provider.id == "busan":
+                    self.authenticated = False
+                    if self.on_session_expired is not None:
+                        self.on_session_expired()
+                    raise
                 await self.login()  # Read-only replay, once; never used for writes.
                 text = await self._request(path, data)
                 if not text.lstrip().startswith(("{", "[")):

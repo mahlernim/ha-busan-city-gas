@@ -25,6 +25,7 @@ def test_manifest_and_translation_schemas():
         "gasapp_identity",
         "gasapp_terms",
         "gasapp_sms",
+        "busan_sms",
         "energytalk_credentials",
         "login",
         "contracts",

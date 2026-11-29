@@ -66,7 +66,7 @@ class FakePortal:
         if request.path.endswith("/loginProcess.do"):
             data = await request.post()
             assert data["id"] == "test-user" and data["pw"] == "test-password"
-            response = web.json_response({"errCd": "S"})
+            response = web.json_response({"errCd": "S", "confirmYn": "N"})
             response.set_cookie("JSESSIONID", "synthetic-session")
             return response
         if request.path.endswith("/selfRead.do") and self.expire_form_once:
@@ -195,6 +195,7 @@ async def manager_for(fake, client):
         return await client.submit(CONTRACT, window, value, now=NOW)
 
     manager = SubmissionManager(state, persist, query, write, enabled=True)
+    await client.login()
     initial = await query()
     fake.checkpoint = lambda: saved[-1][initial.cycle]
     proposal = manager.proposal("35.9", "sensor", NOW, initial)
@@ -235,6 +236,7 @@ async def test_real_http_busan_revision_posts_once_and_reads_back_new_value(fake
             revision_from=revision_from,
         )
 
+    await client.login()
     initial = await query()
     state[initial.cycle] = {
         "status": "confirmed",
@@ -254,16 +256,17 @@ async def test_real_http_busan_revision_posts_once_and_reads_back_new_value(fake
     assert fake.payloads[0]["cust_readingresult"] == "44"
 
 
-async def test_expired_form_session_reauthenticates_before_one_submission(fake_portal):
+async def test_expired_form_session_blocks_submission(fake_portal):
     fake, client = fake_portal
     manager, proposal, window, saved = await manager_for(fake, client)
     fake.expire_form_once = True
-    result = await manager.submit(proposal["id"], NOW, lambda p, w: None)
-    assert result["status"] == "confirmed" and result["accepted"] == "35"
-    assert fake.requests.count("/busan/login/loginProcess.do") == 2
-    assert fake.requests.count("/busan/read/selfRead.do") == 2
-    assert len(fake.payloads) == 1
-    assert saved[-1][window.cycle]["status"] == "confirmed"
+    with pytest.raises(GasError, match="reauth_required"):
+        await manager.submit(proposal["id"], NOW, lambda p, w: None)
+    assert fake.requests.count("/busan/read/selfRead.do") == 1
+    assert fake.requests.count("/busan/login/loginProcess.do") == 1
+    assert not fake.payloads
+    assert saved[-1][window.cycle]["status"] == "not_sent"
+
 
 
 async def test_repeated_login_redirect_stops_before_write(fake_portal):
@@ -272,7 +275,7 @@ async def test_repeated_login_redirect_stops_before_write(fake_portal):
     fake.form = "<script>parent.location.replace('/busan/login/login.do');</script>"
     with pytest.raises(GasError, match="reauth_required"):
         await manager.submit(proposal["id"], NOW, lambda p, w: None)
-    assert fake.requests.count("/busan/login/loginProcess.do") == 2
+    assert fake.requests.count("/busan/login/loginProcess.do") == 1
     assert not fake.payloads
     assert manager.state[window.cycle]["status"] == "not_sent"
 
@@ -571,6 +574,7 @@ async def test_ha_panel_handler_through_runtime_to_http(fake_portal, hass, monke
     monkeypatch.setattr(test_ha, "CONTRACT", CONTRACT)
     monkeypatch.setattr(coordinator.dt_util, "now", lambda: NOW)
     runtime = await test_ha.make_runtime(hass)
+    await client.login()
     runtime.client = client
     hass.data[DOMAIN] = {runtime.entry.entry_id: runtime}
     hass.auth = SimpleNamespace(
@@ -633,6 +637,7 @@ async def test_ha_websocket_revision_surface_seals_and_submits_prior_value(
     monkeypatch.setattr(test_ha, "CONTRACT", CONTRACT)
     monkeypatch.setattr(coordinator.dt_util, "now", lambda: NOW)
     runtime = await test_ha.make_runtime(hass)
+    await client.login()
     runtime.client = client
     hass.data[DOMAIN] = {runtime.entry.entry_id: runtime}
     hass.auth = SimpleNamespace(

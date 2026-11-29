@@ -42,7 +42,10 @@ async def test_login_progress_reuses_task_and_cancel_closes_it(hass):
     flow = GasConfigFlow()
     flow.hass = hass
     flow.context = {"source": "user"}
-    with patch.object(PortalClient, "contracts", slow_login):
+    with (
+        patch.object(PortalClient, "login", AsyncMock()),
+        patch.object(PortalClient, "contracts", slow_login),
+    ):
         await flow.async_step_user({"provider_id": "busan"})
         first = await flow.async_step_credentials({"username": "test", "password": "fake"})
         second = await flow.async_step_credentials({"username": "test", "password": "fake"})

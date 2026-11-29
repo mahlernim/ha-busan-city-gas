@@ -45,8 +45,19 @@ class AccountCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self.provider = get_provider(entry.data.get("provider_id", "busan"))
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}", private=True)
-        self.session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())
+        jar = (
+            hass.data.get(f"{DOMAIN}_busan_sessions", {}).pop(entry.unique_id, None)
+            if self.provider.id == "busan"
+            else None
+        )
+        self.session = aiohttp.ClientSession(
+            cookie_jar=jar if jar is not None else aiohttp.CookieJar()
+        )
         self.client = create_client(self.session, entry.data, self.provider)
+        if self.provider.id == "busan":
+            self.client.on_session_expired = lambda: entry.async_start_reauth(hass)
+        if jar is not None:
+            self.client.authenticated = True
         self.contracts = {c["key"]: Contract(**c) for c in entry.data["contracts"]}
         self.saved: dict = {}
         self.estimates: dict[str, Estimate] = {}

@@ -21,10 +21,13 @@ CONTRACT = Contract("test-key", "test-bp", "test-ca", "테스트 계약")
 async def finish_login(flow):
     result = await flow.async_step_user({"provider_id": "busan"})
     assert result["step_id"] == "credentials"
-    result = await flow.async_step_credentials({"username": "test", "password": "not-real"})
-    assert result["type"] == "progress"
-    assert "not-real" not in str(result)
-    await flow.login_task
+    with patch(
+        "custom_components.busan_city_gas.portal.PortalClient.login", new_callable=AsyncMock
+    ):
+        result = await flow.async_step_credentials({"username": "test", "password": "not-real"})
+        assert result["type"] == "progress"
+        assert "not-real" not in str(result)
+        await flow.login_task
     result = await flow.async_step_login()
     assert result["type"] == "progress_done"
     return await flow.async_step_login_result()

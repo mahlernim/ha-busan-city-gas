@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from dataclasses import asdict
 
@@ -22,6 +24,7 @@ from .portal import (
     ConnectionError,
     Contract,
     PortalClient,  # noqa: F401 - compatibility for adapter injection
+    SmsRequired,
     opaque,
 )
 from .provider import PROVIDERS, default_profile, default_region, get_provider
@@ -168,6 +171,9 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.gasapp_terms = []
         self.gasapp_challenge = {}
         self.reauth_entry = None
+        self.busan_jar = None
+        self.sms_deadline = None
+        self.sms_lock = asyncio.Lock()
 
     @staticmethod
     @callback
@@ -334,9 +340,16 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _login(self):
         try:
-            async with aiohttp.ClientSession() as session:
+            self.sms_deadline = None
+            if self.provider.id == "busan":
+                self.busan_jar = aiohttp.CookieJar()
+            async with aiohttp.ClientSession(cookie_jar=self.busan_jar) as session:
                 client = create_client(session, self.credentials, self.provider)
+                if self.provider.id == "busan":
+                    await client.login()
                 self.contracts = await client.contracts()
+        except SmsRequired:
+            self.sms_deadline = time.monotonic() + 180
         except AuthenticationError:
             self.login_error = "invalid_auth"
         except ConnectionError:
@@ -357,7 +370,12 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_progress_done(next_step_id="login_result")
 
     async def async_step_login_result(self, user_input=None):
+        if self.sms_deadline is not None:
+            return await self.async_step_busan_sms()
         if self.login_error:
+            self.busan_jar = None
+            if self.reauth_entry and self.provider.id == "busan":
+                return await self.async_step_reauth_confirm()
             if self.provider.family == "gasapp":
                 return await self.async_step_gasapp_identity()
             if self.provider.family == "energytalk":
@@ -370,16 +388,24 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             existing = {c["key"] for c in self.reauth_entry.data["contracts"]}
             if not existing.issubset({c.key for c in self.contracts}):
                 return self.async_abort(reason="wrong_account")
-            return self.async_update_reload_and_abort(
-                self.reauth_entry,
-                data_updates={
-                    **self.credentials,
-                    "contracts": [
-                        asdict(next(c for c in self.contracts if c.key == old["key"]))
-                        for old in self.reauth_entry.data["contracts"]
-                    ],
-                },
-            )
+            entry = self.reauth_entry
+            updates = {
+                **self.credentials,
+                "contracts": [
+                    asdict(next(c for c in self.contracts if c.key == old["key"]))
+                    for old in entry.data["contracts"]
+                ],
+            }
+            if self.provider.id == "busan":
+                self._handoff_busan(entry.unique_id)
+                # A changed loaded entry already reloads via its update listener.
+                changed = self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, **updates}
+                )
+                if not changed or not entry.update_listeners:
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(reason="reauth_successful")
+            return self.async_update_reload_and_abort(entry, data_updates=updates)
         await self.async_set_unique_id(
             opaque(
                 f"{self.provider.code}:"
@@ -396,8 +422,69 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_tariff()
         return await self.async_step_contracts()
 
+    def _handoff_busan(self, unique_id):
+        if self.busan_jar is not None:
+            sessions = self.hass.data.setdefault(f"{DOMAIN}_busan_sessions", {})
+            jar = self.busan_jar
+            sessions[unique_id] = jar
+
+            def discard_if_unused():
+                if sessions.get(unique_id) is jar:
+                    sessions.pop(unique_id)
+
+            self.hass.loop.call_later(60, discard_if_unused)
+            self.busan_jar = None
+
+    async def async_step_busan_sms(self, user_input=None):
+        if self.sms_lock.locked():
+            return self.async_show_form(step_id="busan_sms", errors={"base": "sms_busy"})
+        async with self.sms_lock:
+            return await self._busan_sms_form(user_input)
+
+    async def _busan_sms_form(self, user_input):
+        errors = {}
+        if self.sms_deadline is None or self.busan_jar is None:
+            return self.async_abort(reason="sms_session_expired")
+        if user_input is not None:
+            resend = user_input.get("resend", False)
+            if not resend and time.monotonic() >= self.sms_deadline:
+                errors["base"] = "sms_code_expired"
+            else:
+                try:
+                    async with aiohttp.ClientSession(cookie_jar=self.busan_jar) as session:
+                        client = create_client(session, self.credentials, self.provider)
+                        await client.sms(None if resend else user_input.get("otp", ""))
+                        if resend:
+                            self.sms_deadline = time.monotonic() + 180
+                        else:
+                            self.sms_deadline = None
+                            self.contracts = await client.contracts()
+                            return await self.async_step_login_result()
+                except AuthenticationError:
+                    return self.async_abort(reason="sms_session_expired")
+                except GasError as error:
+                    if self.sms_deadline is None:
+                        self.login_error = (
+                            "schema_changed"
+                            if not isinstance(error, ConnectionError)
+                            else "cannot_connect"
+                        )
+                        return await self.async_step_login_result()
+                    errors["base"] = (
+                        str(error)
+                        if str(error) in ("invalid_otp", "sms_resend_failed", "cannot_connect")
+                        else "schema_changed"
+                    )
+        return self.async_show_form(
+            step_id="busan_sms",
+            data_schema=vol.Schema({vol.Optional("otp"): str, vol.Optional("resend"): bool}),
+            errors=errors,
+        )
+
     @callback
     def async_remove(self):
+        self.busan_jar = None
+        self.sms_deadline = None
         self.gasapp_identity, self.gasapp_terms, self.gasapp_challenge = {}, [], {}
         self.credentials = {}
         if self.login_task and not self.login_task.done():
@@ -569,6 +656,7 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_summary(self, user_input=None):
         if user_input is not None:
+            self._handoff_busan(self.unique_id)
             return self.async_create_entry(
                 title=self.provider.name,
                 data={
@@ -612,10 +700,17 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(self, user_input=None):
-        errors = {}
+        errors = {"base": self.login_error} if self.login_error else {}
         if user_input:
             entry = self._get_reauth_entry()
             provider = get_provider(entry.data.get("provider_id", "busan"))
+            if provider.id == "busan":
+                self.credentials = {
+                    "username": entry.data["username"],
+                    "password": user_input["password"],
+                }
+                self.login_task = self.login_error = None
+                return await self.async_step_login()
             try:
                 async with aiohttp.ClientSession() as session:
                     contracts = await create_client(

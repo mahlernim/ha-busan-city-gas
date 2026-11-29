@@ -167,8 +167,10 @@ async def test_emergency_disabled_submit_is_not_an_http_request(monkeypatch):
     client._request.assert_not_called()
 
 
-async def test_only_one_read_reauth_replay():
-    client = PortalClient(None, "test-user", "test-password")
+async def test_other_provider_keeps_one_read_reauth_replay():
+    from custom_components.busan_city_gas.provider import get_provider
+
+    client = PortalClient(None, "test-user", "test-password", get_provider("koone"))
     client.authenticated = True
     client.login = AsyncMock()
     client._request = AsyncMock(side_effect=[AuthenticationError("reauth_required"), "<p>ok</p>"])
