@@ -81,9 +81,10 @@ async def test_new_account_password_storage_is_explicit(hass, portal, remember):
     flow.selected = flow.contracts
     result = await flow.async_step_summary({})
     assert result["data"].get("remember_password", False) is remember
-    assert ("password" in result["data"]) is remember
-    if remember:
-        assert result["data"]["password"] == "synthetic-value"
+    # The previous release expects a password key even without a saved value.
+    assert result["data"]["password"] == ("synthetic-value" if remember else "")
+    if not remember:
+        assert "synthetic-value" not in str(result)
     assert "password" not in str(result["options"])
     assert "012345" not in str(result)
     flow.async_remove()
@@ -202,7 +203,7 @@ async def test_bad_saved_password_requires_manual_login_and_matching_contract(
         assert (await flow.async_step_busan_sms({"otp": "012345"}))["reason"] == "reauth_successful"
         await hass.async_block_till_done()
         reload.assert_awaited_once_with(item.entry_id)
-    assert item.data.get("password") == ("new-synthetic" if remember else None)
+    assert item.data["password"] == ("new-synthetic" if remember else "")
     assert ("remember_password" in item.data) is remember
     assert item.data["contracts"] == original["contracts"]
 
@@ -227,7 +228,7 @@ async def test_settings_allow_legacy_consent_and_immediate_removal_without_reloa
             assert done["type"] == "create_entry"
             assert "test-pass" not in str(done)
             assert item.options == before
-            assert ("password" in item.data) is enable
+            assert item.data["password"] == ("test-pass" if enable else "")
             assert ("remember_password" in item.data) is enable
             await hass.async_block_till_done()
             reload.assert_not_awaited()
@@ -236,6 +237,21 @@ async def test_settings_allow_legacy_consent_and_immediate_removal_without_reloa
         hass.config_entries.async_update_entry(item, options={"contracts": {}})
         await hass.async_block_till_done()
         reload.assert_awaited_once_with(item.entry_id)
+
+
+async def test_empty_compatibility_value_never_allows_password_reuse(hass, portal):
+    item = account(hass, saved=True)
+    await options(hass, item).async_step_busan_password({"remember_password": False})
+    assert item.data["password"] == ""
+    assert "test-pass" not in str(item.data)
+    flow = reauth(hass, item)
+    form = await flow.async_step_reauth(item.data)
+    assert form["step_id"] == "reauth_confirm"
+    with pytest.raises(vol.Invalid):
+        form["data_schema"]({"remember_password": True})
+    result = await flow.async_step_reauth_confirm({"remember_password": True})
+    assert result["errors"]["base"] == "password_required"
+    assert not portal.calls
 
 
 @pytest.mark.parametrize("during_sms", [False, True])
@@ -262,7 +278,7 @@ async def test_removal_wins_over_stale_sign_in(hass, portal, during_sms):
         assert not flow.credentials and flow.busan_jar is None
         assert "confirmSms.do" not in portal.calls
         assert "sendConfirmSms.do" not in portal.calls
-        assert "password" not in item.data and "remember_password" not in item.data
+        assert item.data["password"] == "" and "remember_password" not in item.data
         assert not hass.data.get(f"{DOMAIN}_busan_sessions")
         await hass.async_block_till_done()
         reload.assert_not_awaited()

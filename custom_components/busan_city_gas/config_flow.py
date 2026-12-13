@@ -185,6 +185,15 @@ def _remembers_password(entry) -> bool:
     return entry.data.get("remember_password") is True and bool(entry.data.get("password"))
 
 
+def _set_busan_password_preference(data: dict, remember: bool) -> None:
+    if remember and data.get("password"):
+        data["remember_password"] = True
+    else:
+        # v0.6.11 reads this key at startup. Retain no secret on opt-out.
+        data["password"] = ""
+        data.pop("remember_password", None)
+
+
 class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 2
 
@@ -372,11 +381,7 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _entry_data(self, existing=None):
         data = {**(existing or {}), **self.credentials}
         if self.provider.id == "busan":
-            if self.remember_password:
-                data["remember_password"] = True
-            else:
-                data.pop("password", None)
-                data.pop("remember_password", None)
+            _set_busan_password_preference(data, self.remember_password)
         return data
 
     async def _login(self):
@@ -939,11 +944,7 @@ class GasOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason="busan_password_unavailable")
         if user_input is not None:
             data = dict(entry.data)
-            if user_input.get("remember_password") is True:
-                data["remember_password"] = True
-            else:
-                data.pop("password", None)
-                data.pop("remember_password", None)
+            _set_busan_password_preference(data, user_input.get("remember_password") is True)
             self.hass.config_entries.async_update_entry(entry, data=data)
             return self.async_create_entry(title="", data=dict(entry.options))
         return self.async_show_form(
