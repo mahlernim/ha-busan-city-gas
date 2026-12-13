@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import voluptuous as vol
@@ -147,7 +148,10 @@ async def async_setup_entry(hass, entry):
         await coordinator.shutdown()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
-    entry.async_on_unload(entry.add_update_listener(update_listener))
+    listener = update_listener
+    if coordinator.provider.id == "busan":
+        listener = partial(update_listener, loaded_settings=_busan_settings(entry))
+    entry.async_on_unload(entry.add_update_listener(listener))
     frontend_dir = Path(__file__).parent / "frontend"
     if not hass.data[DOMAIN].get("static_registered"):
         await hass.http.async_register_static_paths(
@@ -194,7 +198,26 @@ async def async_migrate_entry(hass, entry):
     return True
 
 
-async def update_listener(hass, entry):
+def _busan_settings(entry):
+    # Password preferences only affect the next interactive login.
+    return (
+        entry.unique_id,
+        entry.options,
+        {
+            key: value
+            for key, value in entry.data.items()
+            if key not in ("password", "remember_password")
+        },
+    )
+
+
+async def update_listener(hass, entry, *, loaded_settings=None):
+    if (
+        loaded_settings is not None
+        and loaded_settings == _busan_settings(entry)
+        and entry.unique_id not in hass.data.get(f"{DOMAIN}_busan_sessions", {})
+    ):
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

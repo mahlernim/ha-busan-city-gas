@@ -84,10 +84,14 @@
         "data": {}
       },
       "reauth_confirm": {
-        "title": "비밀번호 다시 입력",
-        "description": "기존 계약과 이력은 유지됩니다.",
+        "title": "Sign in again",
+        "description": "Your contracts and meter history will be kept.",
         "data": {
-          "password": "새 비밀번호"
+          "password": "Password",
+          "remember_password": "Remember password"
+        },
+        "data_description": {
+          "remember_password": "If the password field is optional, select this and leave it blank to use the existing password. After successful sign-in, Home Assistant saves the password if selected or removes it if cleared."
         }
       },
       "login": {
@@ -99,11 +103,13 @@
         "description": "선택한 공급사 홈페이지의 회원 아이디·비밀번호를 입력하세요. 로그인 후 연결된 계약을 자동으로 찾습니다. 고객번호·쿠키는 입력하지 않습니다.\n다음 버튼을 누르면 로그인 상태가 표시됩니다. 고지서 이력은 설치를 마친 뒤 백그라운드에서 가져옵니다.",
         "data": {
           "username": "아이디",
-          "password": "비밀번호"
+          "password": "비밀번호",
+          "remember_password": "Remember password"
         },
         "data_description": {
           "username": "선택한 공급사 홈페이지에서 사용하는 아이디입니다.",
-          "password": "비밀번호는 HA 설정 저장소에 보관됩니다. 브라우저 화면·로그에는 노출하지 않습니다."
+          "password": "For Busan, the password is saved only if you select Remember password. Other website passwords are stored in Home Assistant settings.",
+          "remember_password": "Save this account’s password in Home Assistant for one-click sign-in during reauthentication. You still need to enter any SMS code yourself."
         }
       },
       "tariff": {
@@ -153,6 +159,14 @@
           "otp": "Verification code",
           "resend": "Resend code"
         }
+      },
+      "busan_reauth": {
+        "title": "Sign in to Busan City Gas again",
+        "description": "Signing in may send you a text message. Enter the code if prompted. This does not submit a meter reading.",
+        "menu_options": {
+          "busan_use_saved": "Sign in with saved password",
+          "reauth_confirm": "Enter a password manually"
+        }
       }
     },
     "error": {
@@ -167,7 +181,9 @@
       "invalid_tariff": "지원되는 주택용 요금 유형과 지역을 선택하세요.",
       "sms_code_expired": "Code expired. Select resend.",
       "sms_resend_failed": "Could not resend the code.",
-      "sms_busy": "Another SMS request is in progress."
+      "sms_busy": "Another SMS request is in progress.",
+      "password_required": "Enter your password.",
+      "busan_password_changed": "Password preferences changed. The previous request was canceled. Please sign in again."
     },
     "abort": {
       "no_contracts": "연결된 계약이 없습니다. 선택한 도시가스 공급사 홈페이지에서 계약 연결을 확인하세요.",
@@ -194,7 +210,8 @@
           "source": "센서·보정",
           "notifications": "알림·시간",
           "policy": "제출 정책",
-          "tariff": "주택용 요금 유형·지역"
+          "tariff": "주택용 요금 유형·지역",
+          "busan_password": "Remember password"
         }
       },
       "pulse": {
@@ -254,10 +271,20 @@
           "tariff_region": "요금 지역",
           "tariff_profile": "주택용 유형"
         }
+      },
+      "busan_password": {
+        "title": "Manage Busan City Gas password",
+        "description": "Home Assistant has a saved password for this account. Enable this for one-click sign-in on all its contracts. Saving with this off removes the password without signing you out.",
+        "data": {
+          "remember_password": "Remember password"
+        }
       }
     },
     "error": {
       "invalid_source": "m³ 단위 누적 센서를 선택하세요."
+    },
+    "abort": {
+      "busan_password_unavailable": "No password is saved. You can choose to save one the next time you sign in."
     }
   }
 }

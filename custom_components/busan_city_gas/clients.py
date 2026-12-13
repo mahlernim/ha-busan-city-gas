@@ -24,4 +24,6 @@ def create_client(session, data, provider, **kwargs):
         from .samchully import SamchullyClient
 
         return SamchullyClient(session, data, provider)
-    return PortalClient(session, data["username"], data["password"], provider, **kwargs)
+    # Busan can use an authenticated cookie jar with no stored password.
+    password = data.get("password", "") if provider.id == "busan" else data["password"]
+    return PortalClient(session, data["username"], password, provider, **kwargs)
