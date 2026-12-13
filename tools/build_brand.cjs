@@ -21,6 +21,6 @@ async function build() {
       }
     }
   }
-  fs.copyFileSync(path.join(root,'brand/NOTICE.txt'),path.join(root,'custom_components/busan_city_gas/brand/NOTICE.txt'));
+  fs.copyFileSync(path.join(root,'brand/NOTICE.txt'),path.join(root,'custom_components/busan_city_gas/BRAND_NOTICE.txt'));
 }
 build().catch(error => {console.error(error); process.exitCode=1;});

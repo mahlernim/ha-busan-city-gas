@@ -2,7 +2,8 @@
   "domain": "busan_city_gas",
   "name": "똑똑 자가검침 AI",
   "after_dependencies": [
-    "mobile_app"
+    "mobile_app",
+    "recorder"
   ],
   "codeowners": [
     "@mahlernim"
