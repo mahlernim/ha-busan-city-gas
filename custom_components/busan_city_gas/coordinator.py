@@ -54,7 +54,11 @@ class AccountCoordinator(DataUpdateCoordinator):
         self.session = aiohttp.ClientSession(
             cookie_jar=jar if jar is not None else aiohttp.CookieJar()
         )
-        self.client = create_client(self.session, entry.data, self.provider)
+        # Busan passwords are only for an explicit config-flow login.
+        credentials = (
+            {"username": entry.data["username"]} if self.provider.id == "busan" else entry.data
+        )
+        self.client = create_client(self.session, credentials, self.provider)
         if self.provider.id == "busan":
             self.client.on_session_expired = lambda: entry.async_start_reauth(hass)
         if jar is not None:

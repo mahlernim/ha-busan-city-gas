@@ -175,6 +175,25 @@ def policy_schema(defaults: dict, *, deadline: bool = True) -> vol.Schema:
     return vol.Schema(fields)
 
 
+def _password_selector():
+    return selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+    )
+
+
+def _remembers_password(entry) -> bool:
+    return entry.data.get("remember_password") is True and bool(entry.data.get("password"))
+
+
+def _set_busan_password_preference(data: dict, remember: bool) -> None:
+    if remember and data.get("password"):
+        data["remember_password"] = True
+    else:
+        # v0.6.11 reads this key at startup. Retain no secret on opt-out.
+        data["password"] = ""
+        data.pop("remember_password", None)
+
+
 class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 2
 
@@ -191,6 +210,8 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.gasapp_terms = []
         self.gasapp_challenge = {}
         self.reauth_entry = None
+        self.remember_password = False
+        self._busan_auth_state = None
         self.busan_jar = None
         self.sms_deadline = None
         self.sms_lock = asyncio.Lock()
@@ -341,22 +362,27 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             if self.login_task and not self.login_task.done():
                 return await self.async_step_login()
-            self.credentials = dict(user_input)
+            self.credentials = {
+                "username": user_input["username"],
+                "password": user_input["password"],
+            }
+            if self.provider.id == "busan":
+                self.remember_password = user_input.get("remember_password") is True
             self.login_error = None
             self.login_task = None
             return await self.async_step_login()
+        fields = {vol.Required("username"): str, vol.Required("password"): _password_selector()}
+        if self.provider.id == "busan":
+            fields[vol.Optional("remember_password", default=self.remember_password)] = bool
         return self.async_show_form(
-            step_id="credentials",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("username"): str,
-                    vol.Required("password"): selector.TextSelector(
-                        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-                    ),
-                }
-            ),
-            errors=errors,
+            step_id="credentials", data_schema=vol.Schema(fields), errors=errors
         )
+
+    def _entry_data(self, existing=None):
+        data = {**(existing or {}), **self.credentials}
+        if self.provider.id == "busan":
+            _set_busan_password_preference(data, self.remember_password)
+        return data
 
     async def _login(self):
         try:
@@ -376,6 +402,10 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self.login_error = "cannot_connect"
         except GasError:
             self.login_error = "schema_changed"
+        finally:
+            if self.provider.id == "busan" and (self.login_error or not self.remember_password):
+                # SMS verification uses the challenge cookie, never the password.
+                self.credentials.pop("password", None)
 
     async def async_step_login(self, user_input=None):
         if self.login_task is None:
@@ -390,11 +420,14 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_progress_done(next_step_id="login_result")
 
     async def async_step_login_result(self, user_input=None):
+        if self._busan_password_changed():
+            return await self._refresh_busan_reauth()
         if self.sms_deadline is not None:
             return await self.async_step_busan_sms()
         if self.login_error:
             self.busan_jar = None
             if self.reauth_entry and self.provider.id == "busan":
+                self.credentials = {}
                 return await self.async_step_reauth_confirm()
             if self.provider.family == "gasapp":
                 return await self.async_step_gasapp_identity()
@@ -409,23 +442,23 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not existing.issubset({c.key for c in self.contracts}):
                 return self.async_abort(reason="wrong_account")
             entry = self.reauth_entry
-            updates = {
-                **self.credentials,
-                "contracts": [
-                    asdict(next(c for c in self.contracts if c.key == old["key"]))
-                    for old in entry.data["contracts"]
-                ],
-            }
+            contracts = [
+                asdict(next(c for c in self.contracts if c.key == old["key"]))
+                for old in entry.data["contracts"]
+            ]
             if self.provider.id == "busan":
                 self._handoff_busan(entry.unique_id)
                 # A changed loaded entry already reloads via its update listener.
                 changed = self.hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, **updates}
+                    entry, data={**self._entry_data(entry.data), "contracts": contracts}
                 )
+                self._busan_auth_state = self._password_state(entry)
                 if not changed or not entry.update_listeners:
                     self.hass.config_entries.async_schedule_reload(entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
-            return self.async_update_reload_and_abort(entry, data_updates=updates)
+            return self.async_update_reload_and_abort(
+                entry, data_updates={**self.credentials, "contracts": contracts}
+            )
         await self.async_set_unique_id(
             opaque(
                 f"{self.provider.code}:"
@@ -463,6 +496,8 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _busan_sms_form(self, user_input):
         errors = {}
+        if self._busan_password_changed():
+            return await self._refresh_busan_reauth()
         if self.sms_deadline is None or self.busan_jar is None:
             return self.async_abort(reason="sms_session_expired")
         if user_input is not None:
@@ -472,7 +507,9 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 try:
                     async with aiohttp.ClientSession(cookie_jar=self.busan_jar) as session:
-                        client = create_client(session, self.credentials, self.provider)
+                        client = create_client(
+                            session, {"username": self.credentials["username"]}, self.provider
+                        )
                         await client.sms(None if resend else user_input.get("otp", ""))
                         if resend:
                             self.sms_deadline = time.monotonic() + 180
@@ -701,7 +738,7 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(
                 title=self.provider.name,
                 data={
-                    **self.credentials,
+                    **self._entry_data(),
                     "provider_id": self.provider.id,
                     "contracts": [asdict(c) for c in self.selected],
                 },
@@ -738,20 +775,93 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "gasapp_device_id": entry_data.get("gasapp_device_id", str(uuid.uuid4()))
             }
             return await self.async_step_gasapp_identity()
+        if self.provider.id == "busan":
+            self._busan_auth_state = self._password_state(self.reauth_entry)
+            self.remember_password = _remembers_password(self.reauth_entry)
+            if self.remember_password:
+                return await self.async_step_busan_reauth()
         return await self.async_step_reauth_confirm()
+
+    @staticmethod
+    def _password_state(entry):
+        # An open reauth flow must not restore a password removed in Options.
+        return (
+            entry.data["username"],
+            bool(entry.data.get("password")),
+            _remembers_password(entry),
+        )
+
+    def _busan_password_changed(self):
+        return (
+            self.provider.id == "busan"
+            and self.reauth_entry is not None
+            and self._busan_auth_state != self._password_state(self.reauth_entry)
+        )
+
+    async def _refresh_busan_reauth(self):
+        # Discard the old challenge without consuming a code or sending another SMS.
+        self.credentials = {}
+        self.busan_jar = self.sms_deadline = self.login_task = None
+        self.login_error = "busan_password_changed"
+        return await self.async_step_reauth(self.reauth_entry.data)
+
+    async def async_step_busan_reauth(self, user_input=None):
+        # HA may start this flow unattended. Only a menu selection may actually log in.
+        return self.async_show_menu(
+            step_id="busan_reauth", menu_options=["busan_use_saved", "reauth_confirm"]
+        )
+
+    async def async_step_busan_use_saved(self, user_input=None):
+        entry = self._get_reauth_entry()
+        if self.provider.id != "busan" or entry is not self.reauth_entry:
+            return self.async_abort(reason="wrong_account")
+        if self._busan_password_changed() or not _remembers_password(entry):
+            return await self._refresh_busan_reauth()
+        return await self._busan_login(entry, entry.data["password"], True)
+
+    async def _busan_login(self, entry, password, remember):
+        if self.login_task is not None and not self.login_error:
+            return await self.async_step_login()
+        self.credentials = {"username": entry.data["username"], "password": password}
+        self.remember_password = remember
+        self.login_task = self.login_error = None
+        return await self.async_step_login()
 
     async def async_step_reauth_confirm(self, user_input=None):
         errors = {"base": self.login_error} if self.login_error else {}
+        if self.provider.id == "busan":
+            entry = self._get_reauth_entry()
+            if self._busan_password_changed():
+                return await self._refresh_busan_reauth()
+            # Older entries have a password, but no consent to reuse it.
+            legacy = (
+                bool(entry.data.get("password"))
+                and not _remembers_password(entry)
+                and not self.login_error
+            )
+            remember = self.remember_password
+            if user_input is not None:
+                remember = user_input.get("remember_password") is True
+                password = user_input.get("password")
+                if not password and legacy and remember:
+                    password = entry.data["password"]
+                if password:
+                    return await self._busan_login(entry, password, remember)
+                errors["base"] = "password_required"
+            password_field = vol.Optional("password") if legacy else vol.Required("password")
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                data_schema=vol.Schema(
+                    {
+                        password_field: _password_selector(),
+                        vol.Optional("remember_password", default=remember): bool,
+                    }
+                ),
+                errors=errors,
+            )
         if user_input:
             entry = self._get_reauth_entry()
             provider = get_provider(entry.data.get("provider_id", "busan"))
-            if provider.id == "busan":
-                self.credentials = {
-                    "username": entry.data["username"],
-                    "password": user_input["password"],
-                }
-                self.login_task = self.login_error = None
-                return await self.async_step_login()
             try:
                 async with aiohttp.ClientSession() as session:
                     contracts = await create_client(
@@ -779,13 +889,7 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("password"): selector.TextSelector(
-                        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-                    )
-                }
-            ),
+            data_schema=vol.Schema({vol.Required("password"): _password_selector()}),
             errors=errors,
         )
 
@@ -830,7 +934,25 @@ class GasOptionsFlow(config_entries.OptionsFlow):
             "notifications",
             "policy",
         ]
+        if provider.id == "busan" and self.config_entry.data.get("password"):
+            menus.append("busan_password")
         return self.async_show_menu(step_id="menu", menu_options=menus)
+
+    async def async_step_busan_password(self, user_input=None):
+        entry = self.config_entry
+        if entry.data.get("provider_id", "busan") != "busan" or not entry.data.get("password"):
+            return self.async_abort(reason="busan_password_unavailable")
+        if user_input is not None:
+            data = dict(entry.data)
+            _set_busan_password_preference(data, user_input.get("remember_password") is True)
+            self.hass.config_entries.async_update_entry(entry, data=data)
+            return self.async_create_entry(title="", data=dict(entry.options))
+        return self.async_show_form(
+            step_id="busan_password",
+            data_schema=vol.Schema(
+                {vol.Optional("remember_password", default=_remembers_password(entry)): bool}
+            ),
+        )
 
     def finish(self, values):
         current = {**self.current, **values}

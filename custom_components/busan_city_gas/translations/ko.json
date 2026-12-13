@@ -84,10 +84,14 @@
         "data": {}
       },
       "reauth_confirm": {
-        "title": "비밀번호 다시 입력",
-        "description": "기존 계약과 이력은 유지됩니다.",
+        "title": "계정 재인증",
+        "description": "기존 계약과 검침 이력은 유지됩니다.",
         "data": {
-          "password": "새 비밀번호"
+          "password": "비밀번호",
+          "remember_password": "비밀번호 기억하기"
+        },
+        "data_description": {
+          "remember_password": "비밀번호를 HA 설정에 보관합니다. 비밀번호가 선택 입력인 경우, 이 항목만 켜고 입력란을 비워 두면 기존 비밀번호를 사용합니다. 끄고 인증을 마치면 저장된 비밀번호를 삭제합니다."
         }
       },
       "login": {
@@ -99,11 +103,13 @@
         "description": "선택한 공급사 홈페이지의 회원 아이디·비밀번호를 입력하세요. 로그인 후 연결된 계약을 자동으로 찾습니다. 고객번호·쿠키는 입력하지 않습니다.\n다음 버튼을 누르면 로그인 상태가 표시됩니다. 고지서 이력은 설치를 마친 뒤 백그라운드에서 가져옵니다.",
         "data": {
           "username": "아이디",
-          "password": "비밀번호"
+          "password": "비밀번호",
+          "remember_password": "비밀번호 기억하기"
         },
         "data_description": {
           "username": "선택한 공급사 홈페이지에서 사용하는 아이디입니다.",
-          "password": "비밀번호는 HA 설정 저장소에 보관됩니다. 브라우저 화면·로그에는 노출하지 않습니다."
+          "password": "부산도시가스는 ‘비밀번호 기억하기’를 켠 경우에만 저장합니다. 다른 공급사의 홈페이지 비밀번호는 HA 설정에 저장됩니다.",
+          "remember_password": "이 계정의 비밀번호를 HA 설정에 저장합니다. 다음 재인증 때 한 번 눌러 로그인할 수 있습니다. 문자 인증은 직접 완료해 주세요."
         }
       },
       "tariff": {
@@ -153,6 +159,14 @@
           "otp": "인증번호",
           "resend": "인증번호 재전송"
         }
+      },
+      "busan_reauth": {
+        "title": "부산도시가스 재인증",
+        "description": "저장된 비밀번호로 로그인하면 인증 문자가 올 수 있습니다. 문자 인증은 직접 완료해 주세요. 검침값은 제출되지 않습니다.",
+        "menu_options": {
+          "busan_use_saved": "저장된 비밀번호로 로그인",
+          "reauth_confirm": "비밀번호 직접 입력"
+        }
       }
     },
     "error": {
@@ -167,7 +181,9 @@
       "invalid_tariff": "지원되는 주택용 요금 유형과 지역을 선택하세요.",
       "sms_code_expired": "인증 시간이 지났습니다. 재전송을 선택하세요.",
       "sms_resend_failed": "인증번호 재전송에 실패했습니다.",
-      "sms_busy": "이전 인증 요청을 처리하고 있습니다."
+      "sms_busy": "이전 인증 요청을 처리하고 있습니다.",
+      "password_required": "비밀번호를 입력해 주세요.",
+      "busan_password_changed": "비밀번호 저장 설정이 바뀌어 이전 인증 요청을 취소했습니다. 다시 로그인해 주세요."
     },
     "abort": {
       "no_contracts": "연결된 계약이 없습니다. 선택한 도시가스 공급사 홈페이지에서 계약 연결을 확인하세요.",
@@ -194,7 +210,8 @@
           "source": "센서·보정",
           "notifications": "알림·시간",
           "policy": "제출 정책",
-          "tariff": "주택용 요금 유형·지역"
+          "tariff": "주택용 요금 유형·지역",
+          "busan_password": "비밀번호 기억하기"
         }
       },
       "pulse": {
@@ -254,10 +271,20 @@
           "tariff_region": "요금 지역",
           "tariff_profile": "주택용 유형"
         }
+      },
+      "busan_password": {
+        "title": "부산도시가스 비밀번호 관리",
+        "description": "현재 HA 설정에 비밀번호가 있습니다. 이 계정의 모든 계약에 적용됩니다. 켜 두면 다음 재인증에서 한 번 눌러 로그인할 수 있습니다. 꺼진 상태로 저장하면 비밀번호를 삭제합니다. 현재 로그인은 유지됩니다.",
+        "data": {
+          "remember_password": "비밀번호 기억하기"
+        }
       }
     },
     "error": {
       "invalid_source": "m³ 단위 누적 센서를 선택하세요."
+    },
+    "abort": {
+      "busan_password_unavailable": "관리할 비밀번호가 없습니다. 다음 재인증에서 저장 여부를 선택해 주세요."
     }
   }
 }
