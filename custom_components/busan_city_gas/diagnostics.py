@@ -18,7 +18,12 @@ async def async_get_config_entry_diagnostics(hass, entry):
                         bool(b["start"] and b["end"]) for b in view["bills"]
                     ),
                     "source_configured": view["source_configured"],
-                    "calibration_required": view["gap"],
+                    "pulse_m3": view["pulse_m3"],
+                    "calibration_required": view["gap"] or view["adjustment_pending"],
+                    "reauth_required": view["reauth_required"],
+                    "manual_only": view["manual_only"],
+                    "average_days": view["average_days"],
+                    "period_closed": view.get("period_closed", False),
                     "window_status": view["window_status"],
                     "submission_status": view["submission_status"],
                     "automatic_submission": view["automatic_submission"],

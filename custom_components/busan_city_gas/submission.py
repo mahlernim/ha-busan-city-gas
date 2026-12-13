@@ -232,7 +232,7 @@ class SubmissionManager:
                     cycle.pop("revision_observed_before", None)
                     cycle.pop("revision_rejected_day", None)
                     await self.persist()
-                    return dict(cycle)
+                    return {**cycle, "already_confirmed": True}
                 if window.submitted is not None and decimal(window.submitted) != decimal(
                     sealed_from
                 ):
@@ -263,7 +263,7 @@ class SubmissionManager:
                     raise GasError("revision_submission_unavailable")
             already_confirmed = await self.reconcile(window, now)
             if already_confirmed and not is_revision:
-                return self.state[window.cycle]
+                return {**self.state[window.cycle], "already_confirmed": True}
             if not window.is_open(now.date()):
                 raise GasError("window_closed")
             if cycle.get("status") in ("pending", "uncertain"):

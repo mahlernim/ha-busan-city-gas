@@ -26,9 +26,10 @@ from .const import (
     DOMAIN,
     EVENT_UPDATED,
     PANEL_PATH,
+    PULSE_SIZES_M3,
     SUBMISSION_ENABLED,
 )
-from .model import Bill, Estimate, GasError, MeterWindow, Tariff, decimal, forecast
+from .model import Bill, Estimate, GasError, MeterWindow, Tariff, decimal, forecast, pulse_volume
 from .portal import AuthenticationError, Contract, PortalClient
 from .provider import default_region, get_provider
 from .sensorless import SensorlessModel
@@ -76,6 +77,27 @@ class AccountCoordinator(DataUpdateCoordinator):
         self.models = {}
         self.startup_deadlines = {}
         self._closing = False
+        self._entity_views = {}
+        self._last_tick_day = self.ready_at.date()
+        self._last_saved = self.ready_at
+
+    def pulse_size(self, key):
+        """Enable correction only for the explicitly configured source and volume."""
+        options = self.options(key)
+        size = options.get("pulse_m3")
+        if options["source_entity"] and size in PULSE_SIZES_M3:
+            return decimal(size)
+        return None
+
+    def reading_precision(self, key):
+        step = self.pulse_size(key)
+        return max(1, -step.as_tuple().exponent) if step else 1
+
+    def entity_view(self, key):
+        """Share one snapshot across HA getters. Action validation always calls view()."""
+        if key not in self._entity_views:
+            self._entity_views[key] = self.view(key)
+        return self._entity_views[key]
 
     def options(self, key):
         options = {**DEFAULT_OPTIONS, **self.entry.options.get("contracts", {}).get(key, {})}
@@ -105,11 +127,26 @@ class AccountCoordinator(DataUpdateCoordinator):
                 elif not self.estimates[key].gap and self.estimates[key].source_last is not None:
                     self.startup_deadlines[key] = deadline
             if data.get("estimate") and data.get("source") != source:
+                # Historical buckets belong to the old sensor, not the replacement.
+                data["pulse_days_checked"] = True
                 self.estimates[key].source_last = None
                 self.estimates[key].source_at = None
                 self.estimates[key].gap = True
                 self.startup_deadlines.pop(key, None)
             data["source"] = source
+            estimate = self.estimates[key]
+            step = self.pulse_size(key)
+            if (
+                step
+                and estimate.value
+                and estimate.actual
+                and not estimate.gap
+                and not estimate.adjustment_pending
+            ):
+                anchor = decimal(estimate.actual)
+                value = decimal(estimate.value)
+                if value >= anchor:
+                    estimate.value = str(anchor + pulse_volume(value - anchor, step))
             if data.get("window"):
                 self.windows[key] = MeterWindow(**data["window"])
             self.models[key] = SensorlessModel(data.get("sensorless"))
@@ -176,6 +213,7 @@ class AccountCoordinator(DataUpdateCoordinator):
 
     @callback
     def changed(self):
+        self._entity_views.clear()
         self.async_update_listeners()
         self.hass.bus.async_fire(EVENT_UPDATED, {"entry_id": self.entry.entry_id})
 
@@ -184,6 +222,8 @@ class AccountCoordinator(DataUpdateCoordinator):
         # ESPHome disconnects at CLOSE, when HA is already NOT_RUNNING and
         # is_stopping is false. Remember STOP through the remaining phases.
         self._closing = True
+        # Keep the most recent valid in-memory checkpoint on a clean HA stop.
+        self.hass.async_create_task(self.persist())
 
     def observe(self, key):
         # Shutdown disconnects are expected; keep the last valid timestamp so
@@ -192,6 +232,7 @@ class AccountCoordinator(DataUpdateCoordinator):
             return
         source = self.options(key)["source_entity"]
         if source:
+            self._entity_views.pop(key, None)
             state = self.hass.states.get(source)
             now = dt_util.now()
             raw = state.state if state and not state.attributes.get("restored") else None
@@ -226,9 +267,15 @@ class AccountCoordinator(DataUpdateCoordinator):
                 self.startup_deadlines.pop(key, None)
                 if now >= deadline:
                     self.estimates[key].invalidate(now)
-            self.estimates[key].observe(raw, now)
+            self.estimates[key].observe(
+                raw,
+                now,
+                pulse_m3=self.pulse_size(key),
+                changed_at=state.last_changed if state and valid else None,
+            )
 
     def sync_model(self, key):
+        self._entity_views.pop(key, None)
         item = self.saved["contracts"][key]
         self.models[key].sync(
             [Bill.load(b) for b in item.get("bills", {}).values()],
@@ -270,11 +317,74 @@ class AccountCoordinator(DataUpdateCoordinator):
     async def persist(self):
         async with self.save_lock:
             await self.store.async_save(self.dump())
+            self._last_saved = dt_util.now()
+
+    async def _recover_pulse_days(self, key):
+        """Check old ambiguous midnight buckets once against complete HA hourly totals."""
+        item = self.saved["contracts"][key]
+        if not self.pulse_size(key) or item.get("pulse_days_checked"):
+            return
+        estimate = self.estimates[key]
+        now = dt_util.now()
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=14)
+        candidates = [
+            day
+            for day, row in estimate.days.items()
+            if start.date().isoformat() <= day < end.date().isoformat()
+            and "started" in row
+            and not row.get("complete")
+            and not row.get("invalid")
+        ]
+        if not candidates:
+            item["pulse_days_checked"] = True
+            return
+        if "recorder" not in self.hass.config.components:
+            return
+        source = self.options(key)["source_entity"]
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import statistics_during_period
+
+            stats = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                dt_util.as_utc(start),
+                dt_util.as_utc(end),
+                {source},
+                "hour",
+                None,
+                {"change"},
+            )
+            hours = {
+                row["start"]: row["change"]
+                for row in stats.get(source, [])
+                if row.get("change") is not None and row["end"] - row["start"] == 3600
+            }
+            if not hours:
+                return
+            for day in candidates:
+                row = estimate.days.get(day)
+                if not row or row.get("invalid"):
+                    continue
+                midnight = datetime.fromisoformat(day).replace(tzinfo=now.tzinfo)
+                readings = [hours.get(midnight.timestamp() + 3600 * i) for i in range(24)]
+                if any(v is None or v < 0 for v in readings):
+                    continue
+                actual = sum(decimal(v) for v in readings)
+                if abs(actual - decimal(row["volume"])) < decimal("0.0001"):
+                    row.update(complete=True, verified_by="recorder")
+            item["pulse_days_checked"] = True
+        except Exception:
+            # Optional history must never stop official reads or local operation.
+            LOGGER.warning("Could not verify previous gas pulse days with Recorder")
 
     async def _async_update_data(self):
         self.refreshing = True
         self.changed()
         try:
+            for key in self.contracts:
+                await self._recover_pulse_days(key)
             # Public tariff retrieval is independent of the serialized private
             # session. Keep concurrency bounded to these two read-only lanes.
             results = await asyncio.gather(
@@ -378,6 +488,29 @@ class AccountCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(errors[0])
         return {"updated": dt_util.now().isoformat()}
 
+    def _bill_differences(self, key, bills):
+        """Compare only a confirmed Busan cycle covering this bill, on the same meter."""
+        differences = {}
+        if self.provider.id != "busan":
+            return differences
+        confirmed = {}
+        for cycle, row in self.saved["contracts"][key].get("submissions", {}).items():
+            parts = cycle.split(":")
+            if len(parts) != 3 or row.get("status") != "confirmed" or row.get("accepted") is None:
+                continue
+            meter, start, end = parts
+            confirmed.setdefault(meter, []).append((start, end, row["accepted"]))
+        for bill in bills:
+            if not bill.meter or not bill.end or bill.last_reading is None:
+                continue
+            day = bill.end.isoformat()
+            matches = [
+                value for start, end, value in confirmed.get(bill.meter, []) if start <= day <= end
+            ]
+            if len(matches) == 1 and decimal(matches[0]) != decimal(bill.last_reading):
+                differences[bill.month] = {"submitted": matches[0], "billed": bill.last_reading}
+        return differences
+
     def view(self, key) -> dict:
         item = self.saved["contracts"][key]
         bills = sorted(
@@ -406,6 +539,14 @@ class AccountCoordinator(DataUpdateCoordinator):
         )
         estimate = self.estimates[key]
         cycle = item.get("submissions", {}).get(window.cycle, {}) if window else {}
+        options = self.options(key)
+        schedule = item.get("schedule", {})
+        reauth = self.provider.id == "busan" and not self.client.authenticated
+        pending = bool(options["source_entity"] and estimate.adjustment_pending)
+        manual_only = bool(window and schedule.get("manual_only") == window.cycle)
+        source_blocked = bool(
+            options["source_entity"] and (estimate.gap or pending or estimate.actual is None)
+        )
         revision_value_differs = False
         revision_source_current = False
         if values.get("reading") is not None and cycle.get("accepted") is not None:
@@ -436,9 +577,11 @@ class AccountCoordinator(DataUpdateCoordinator):
             and revision_value_differs
             and revision_source_current
             and cycle.get("revision_rejected_day") != today
+            and not (reauth or source_blocked)
             and key not in self.startup_deadlines
             and not (window and window.private.get("submission_blocked"))
         )
+        differences = self._bill_differences(key, bills)
         prior_year = next(
             (
                 b
@@ -469,8 +612,19 @@ class AccountCoordinator(DataUpdateCoordinator):
             "actual": estimate.actual,
             "actual_at": estimate.actual_at,
             "gap": estimate.gap,
-            "source_configured": bool(self.options(key)["source_entity"]),
+            "source_configured": bool(options["source_entity"]),
+            "pulse_m3": str(self.pulse_size(key) or 0),
             "source_waiting": key in self.startup_deadlines,
+            "adjustment_pending": pending,
+            "reauth_required": reauth,
+            "manual_only": manual_only,
+            "submission_value": int(decimal(values["reading"]))
+            if values.get("reading") is not None
+            else None,
+            "reminder_time": options["reminder_time"][:5] if options["reminder_enabled"] else None,
+            "deadline_time": options["deadline_time"][:5]
+            if options["automatic_submission"]
+            else None,
             "billed_amount": bills[-1].amount if bills else None,
             "previous_amount": bills[-2].amount if len(bills) > 1 else None,
             "last_year_amount": prior_year.amount if prior_year else None,
@@ -511,6 +665,8 @@ class AccountCoordinator(DataUpdateCoordinator):
             "receipt_in_latest_read": cycle.get("receipt_in_latest_read"),
             "confirmation_source": cycle.get("confirmation_source"),
             "submission_blocked": bool(window and window.private.get("submission_blocked"))
+            or reauth
+            or source_blocked
             or key in self.startup_deadlines
             or cycle.get("status") in ("confirmed", "pending", "uncertain")
             or cycle.get("last_attempt_day") == today,
@@ -533,6 +689,7 @@ class AccountCoordinator(DataUpdateCoordinator):
                     "start": b.start.isoformat() if b.start else None,
                     "end": b.end.isoformat() if b.end else None,
                     "unsupported_adjustments": b.unsupported_adjustments,
+                    "reading_difference": differences.get(b.month),
                 }
                 for b in reversed(bills)
             ],
@@ -603,6 +760,8 @@ class AccountCoordinator(DataUpdateCoordinator):
             raise GasError("revision_submission_unsupported")
         view, window = self.view(key), self.windows.get(key)
         estimate = self.estimates[key]
+        if view["adjustment_pending"]:
+            raise GasError("physical_calibration_required")
         if not self.options(key)["source_entity"] and self.current_physical(key):
             if (dt_util.now() - datetime.fromisoformat(estimate.actual_at)).total_seconds() <= 1800:
                 view["reading"], view["origin"] = estimate.actual, "manual"
@@ -666,7 +825,11 @@ class AccountCoordinator(DataUpdateCoordinator):
         if view["reading"] is None or int(decimal(view["reading"])) != proposal["value"]:
             raise GasError("stale_proposal")
         if self.options(key)["source_entity"]:
-            if self.estimates[key].gap or self.estimates[key].actual is None:
+            if (
+                self.estimates[key].gap
+                or self.estimates[key].actual is None
+                or self.estimates[key].adjustment_pending
+            ):
                 raise GasError("physical_calibration_required")
         elif (
             proposal["origin"] == "historical"
@@ -701,7 +864,15 @@ class AccountCoordinator(DataUpdateCoordinator):
 
             async def check():
                 try:
-                    await self.submissions[key].check_receipt(dt_util.now())
+                    window = await self.submissions[key].check_receipt(dt_util.now())
+                    state = self.submissions[key].state.get(window.cycle, {})
+                    if (
+                        self.provider.id == "busan"
+                        and self.client.authenticated
+                        and state.get("status") == "not_sent"
+                        and state.get("error") == "reauth_required"
+                    ):
+                        state.pop("error", None)
                     self.saved["contracts"][key].pop("meter_error", None)
                 except GasError as error:
                     self.saved["contracts"][key]["meter_error"] = str(error)
@@ -726,14 +897,23 @@ class AccountCoordinator(DataUpdateCoordinator):
                 result = await self.submissions[key].submit(
                     proposal_id, dt_util.now(), lambda p, w: self.validate_submission(key, p, w)
                 )
+                self._forget_prompts(key, "submission")
+                if result.get("already_confirmed"):
+                    return result
+                self.estimates[key].record("submitted", dt_util.now(), value=result.get("accepted"))
+                await self.persist()
             finally:
                 self.changed()  # Failed/uncertain writes must also update other phones.
-            self.estimates[key].record("submitted", dt_util.now(), value=result.get("accepted"))
-            await self.persist()
         try:
             await self.clear_notifications(key)
+            response_only = result.get("confirmation_source") == "provider_response"
             await self.send_message(
-                key, "가스 검침 제출 완료", f"접수된 값 {result.get('accepted')} m³"
+                key,
+                "가스 검침 제출 완료",
+                f"공급사 응답 기준 {result.get('accepted')} m³ 제출 완료"
+                if response_only
+                else f"접수된 값 {result.get('accepted')} m³",
+                kind="completed",
             )
         except Exception:
             # The durable receipt must not become a submission failure just
@@ -746,8 +926,25 @@ class AccountCoordinator(DataUpdateCoordinator):
     def tag(self, key, kind="reading"):
         return f"busan-gas-{self.entry.entry_id}-{key}-{kind}"
 
+    def _forget_prompts(self, key, kind):
+        self.prompts = {
+            token: prompt
+            for token, prompt in self.prompts.items()
+            if (prompt["key"], prompt["kind"]) != (key, kind)
+            and prompt["expires"] > dt_util.now().isoformat()
+        }
+
     async def send_message(self, key, title, message, *, actions=None, kind="reading"):
         available = phones(self.hass)
+        # The first phone can acknowledge while HA is still sending to the second.
+        status = {
+            "kind": kind,
+            "requested_at": dt_util.now().isoformat(),
+            "requested_count": 0,
+            "failed_count": 0,
+            "received_by": [],
+        }
+        self.saved["contracts"][key]["notification"] = status
         failures = 0
         sent = 0
         for recipient in self.options(key)["recipients"]:
@@ -769,7 +966,11 @@ class AccountCoordinator(DataUpdateCoordinator):
                             "ttl": 0,
                             "confirmation": True,
                             "alert_once": False,
-                            "clickAction": f"/{PANEL_PATH}?contract={key}",
+                            "clickAction": (
+                                f"/config/integrations/integration/{DOMAIN}"
+                                if kind == "reauth"
+                                else f"/{PANEL_PATH}?contract={key}"
+                            ),
                             "actions": actions or [],
                         },
                     },
@@ -778,20 +979,18 @@ class AccountCoordinator(DataUpdateCoordinator):
                 sent += 1
             except Exception:
                 failures += 1
-        self.saved["contracts"][key]["notification"] = {
-            "requested_at": dt_util.now().isoformat(),
-            "requested_count": sent,
-            "failed_count": failures,
-            "received_by": [],
-        }
+        status.update(requested_count=sent, failed_count=failures)
         await self.persist()
         self.changed()
         return {"requested": sent, "failed": failures}
 
-    async def clear_notifications(self, key):
+    async def clear_notifications(self, key, *, calibrated=False):
+        kinds = ("reading", "submission") if calibrated else ("submission", "error", "reauth")
+        if not calibrated:
+            persistent_notification.async_dismiss(self.hass, self.tag(key, "error"))
         for recipient in self.options(key)["recipients"]:
             if phone := phones(self.hass).get(recipient):
-                for kind in ("reading", "submission"):
+                for kind in kinds:
                     try:
                         await self.hass.services.async_call(
                             "notify",
@@ -805,6 +1004,26 @@ class AccountCoordinator(DataUpdateCoordinator):
     async def prompt(self, key, kind="reading"):
         self.observe(key)
         view = self.view(key)
+        if kind == "submission":
+            if view["submission_status"] == "confirmed":
+                self._forget_prompts(key, kind)
+                return
+            if view["submission_status"] in ("pending", "uncertain"):
+                raise GasError("submission_uncertain")
+            if self.provider.id == "busan" and view["reauth_required"]:
+                raise GasError("reauth_required")
+            if view["source_waiting"]:
+                raise GasError("source_waiting")
+            if view["source_configured"] and (view["gap"] or view["adjustment_pending"]):
+                raise GasError("physical_calibration_required")
+            if not view["window_open"]:
+                raise GasError("window_closed")
+            if view["submission_blocked"]:
+                raise GasError(
+                    "submission_attempted_today"
+                    if view["submission_attempted_at"]
+                    else "portal_reading_present"
+                )
         reading = view["local_reading"] if kind == "reading" else view["reading"]
         if reading is None:
             if kind == "reading":
@@ -815,11 +1034,7 @@ class AccountCoordinator(DataUpdateCoordinator):
                 )
             raise GasError("insufficient_data")
         token = secrets.token_urlsafe(24)
-        self.prompts = {
-            k: p
-            for k, p in self.prompts.items()
-            if p["key"] != key and p["expires"] > dt_util.now().isoformat()
-        }
+        self._forget_prompts(key, kind)
         self.prompts[token] = {
             "key": key,
             "kind": kind,
@@ -831,6 +1046,10 @@ class AccountCoordinator(DataUpdateCoordinator):
             self.prompts[token]["proposal_id"] = proposal["id"]
             buttons = [("submit", "제출하기"), ("open", "변경필요")]
             title, message = "가스 검침 제출", f"{proposal['value']} m³을 제출할까요?"
+            if self.provider.id == "busan" and view["today"] == view["window_end"]:
+                title = "오늘 가스 검침 마감"
+                if view["automatic_submission"] and not view["manual_only"]:
+                    message += f" 미제출 시 {view['deadline_time']}에 인증이 유효한 경우에만 자동 제출합니다."
             if proposal["origin"] == "historical":
                 message += " 과거 사용량·실측 기록 기반 추정값입니다."
             if not SUBMISSION_ENABLED:
@@ -838,7 +1057,7 @@ class AccountCoordinator(DataUpdateCoordinator):
         else:
             buttons = [("confirm", "맞음"), ("plus", "+0.1"), ("minus", "−0.1")]
             title = "가스 검침 보정"
-            message = f"현재 추정값 {decimal(reading):.1f} m³ 같으면 '맞음' 다르면 ±0.1로 보정.\n직접 입력하려면 알림을 누르시오."
+            message = f"현재 추정값 {decimal(reading):.{self.reading_precision(key)}f} m³ 같으면 '맞음' 다르면 ±0.1로 보정.\n직접 입력하려면 알림을 누르시오."
         actions = [
             {"action": "URI", "title": title, "uri": f"/{PANEL_PATH}?contract={key}"}
             if command == "open"
@@ -881,7 +1100,7 @@ class AccountCoordinator(DataUpdateCoordinator):
             elif action in ("confirm", "plus", "minus") and prompt["kind"] == "reading":
                 value = decimal(prompt["reading"])
                 if action == "confirm":
-                    value = decimal(f"{value:.1f}")  # Confirm what the phone displayed.
+                    value = decimal(f"{value:.{self.reading_precision(key)}f}")
                 elif action == "plus":
                     value += decimal("0.1")
                 elif action == "minus":
@@ -890,9 +1109,11 @@ class AccountCoordinator(DataUpdateCoordinator):
                     key, value, physical=action == "confirm", expected=prompt["reading"]
                 )
                 if action == "confirm":
-                    await self.clear_notifications(key)
+                    await self.clear_notifications(key, calibrated=True)
                     await self.send_message(
-                        key, "가스 검침 보정 완료", f"{value:.1f} m³로 보정했습니다."
+                        key,
+                        "가스 검침 보정 완료",
+                        f"{value:.{self.reading_precision(key)}f} m³로 보정했습니다.",
                     )
                 else:
                     await self.prompt(key)
@@ -903,17 +1124,15 @@ class AccountCoordinator(DataUpdateCoordinator):
 
     async def notification_received(self, event):
         for key in self.contracts:
-            if event.data.get("tag") not in (
-                self.tag(key),
-                self.tag(key, "submission"),
-                self.tag(key, "test"),
-            ):
+            status = self.saved["contracts"][key].get("notification")
+            if not status or event.data.get("tag") != self.tag(key, status.get("kind", "reading")):
                 continue
             try:
                 await self.authorize(key, event.context.user_id)
             except GasError:
                 continue
-            status = self.saved["contracts"][key].setdefault("notification", {})
+            if status is not self.saved["contracts"][key].get("notification"):
+                continue
             received = status.setdefault("received_by", [])
             # Store opaque user IDs privately; panel exposes only receipt count.
             if event.context.user_id not in received:
@@ -923,7 +1142,19 @@ class AccountCoordinator(DataUpdateCoordinator):
             self.changed()
 
     async def alert(self, key, code):
+        window = self.windows.get(key)
+        manual_only = (
+            window
+            and self.saved["contracts"][key].get("schedule", {}).get("manual_only") == window.cycle
+        )
         messages = {
+            "reauth_required": (
+                "검침값을 전송하지 않았습니다. 알림을 눌러 다시 인증한 후 전용 화면에서 직접 제출해 주세요."
+                if not manual_only
+                else "인증이 만료되어 이번 마감일 자동 제출을 중단했습니다. 알림을 눌러 다시 인증한 후 오늘 안에 직접 제출해 주세요."
+            ),
+            "cannot_connect": "공급사에 연결할 수 없습니다. 검침값을 전송하지 않았습니다. 연결 복구 후 전용 화면에서 직접 확인해 주세요.",
+            "window_closed": "접수 기간이 변경되었거나 종료되어 제출하지 않았습니다. 공식 정보를 다시 확인해 주세요.",
             "source_waiting": "센서 연결을 기다리고 있습니다. 연결이 확인되기 전에는 제출하지 않습니다.",
             "submission_disabled": "현재 제출 기능이 중지되어 있습니다. 홈페이지에서 직접 제출해 주세요.",
             "submission_uncertain": "접수 여부를 확정할 수 없습니다. 홈페이지에서 확인해 주세요. 중복 제출은 중지했습니다.",
@@ -945,77 +1176,164 @@ class AccountCoordinator(DataUpdateCoordinator):
         persistent_notification.async_create(
             self.hass, message, f"{self.provider.name} 확인 필요", self.tag(key, "error")
         )
-        await self.send_message(key, "가스 검침 확인 필요", message, kind="error")
+        await self.send_message(
+            key,
+            "가스 검침 재인증 필요" if code == "reauth_required" else "가스 검침 확인 필요",
+            message,
+            kind="reauth" if code == "reauth_required" else "error",
+        )
+
+    async def _run_schedule(self, key, local):
+        options = self.options(key)
+        data = self.saved["contracts"][key]
+        marks = data.setdefault("schedule", {})
+        date_key = local.date().isoformat()
+        minute = local.strftime("%H:%M")
+        if (
+            options["weekly_enabled"]
+            and local.weekday() == int(options["weekly_day"])
+            and minute == options["weekly_time"][:5]
+            and marks.get("weekly") != date_key
+        ):
+            marks["weekly"] = date_key
+            await self.persist()
+            try:
+                await self.prompt(key)
+            except GasError as error:
+                await self.alert(key, str(error))
+
+        window = self.windows.get(key)
+        if window is None or window.private.get("dynamic_window"):
+            return
+        cycle = window.cycle
+        manager = self.submissions[key]
+        state = manager.state.get(cycle, {})
+        if state.get("status") == "confirmed":
+            return
+        busan = self.provider.id == "busan"
+        last_day = date_key == window.end
+        reminder = (
+            options["reminder_enabled"]
+            and window.start <= date_key <= window.end
+            and (busan or not last_day)
+            and (
+                minute >= options["reminder_time"][:5]
+                if busan
+                else minute == options["reminder_time"][:5]
+            )
+            and marks.get("reminder") != date_key
+        )
+        deadline = (
+            self.provider.supports_deadline
+            and options["automatic_submission"]
+            and last_day
+            and minute >= options["deadline_time"][:5]
+            and marks.get("deadline") != cycle
+            and marks.get("manual_only") != cycle
+        )
+        if not (reminder or deadline) or (local - self.ready_at).total_seconds() < 60:
+            return
+        retry = marks.get("preflight_retry", {})
+        if retry.get("cycle") != cycle:
+            retry = {}
+        if deadline and retry and local < datetime.fromisoformat(retry["after"]):
+            return
+
+        error_code = None
+        try:
+            if busan and not self.client.authenticated:
+                raise AuthenticationError("reauth_required")
+            fresh = await manager.check_receipt(local)
+            data.pop("meter_error", None)
+            if fresh.cycle != cycle or not fresh.is_open(local.date()):
+                raise GasError("window_closed")
+            state = manager.state.get(cycle, {})
+            if state.get("status") == "confirmed":
+                self._forget_prompts(key, "submission")
+                await self.clear_notifications(key)
+            elif state.get("status") in ("pending", "uncertain"):
+                raise GasError(state.get("error") or "submission_uncertain")
+            elif fresh.private.get("submission_blocked"):
+                raise GasError("portal_reading_present")
+            elif state.get("last_attempt_day") == date_key:
+                raise GasError("submission_attempted_today")
+            elif deadline:
+                # submit() rechecks the cycle, current integer and authenticated
+                # form before its single POST. It never logs in or requests SMS.
+                await self.submit(key, self.propose(key)["id"])
+            else:
+                if busan:
+                    # The meter JSON can succeed even after the form session expires.
+                    available = await self.client.contracts()
+                    if not any(contract.key == key for contract in available):
+                        raise GasError("submission_contract_changed")
+                await self.prompt(key, "submission")
+        except GasError as error:
+            error_code = str(error)
+            state = manager.state.get(cycle, {})
+            if busan and state.get("status") in ("pending", "uncertain"):
+                # A later login or read error says nothing about an earlier write.
+                error_code = state.get("error") or "submission_uncertain"
+            if (
+                busan
+                and deadline
+                and error_code == "cannot_connect"
+                and state.get("status") in (None, "not_sent")
+                and state.get("last_attempt_day") != date_key
+                and retry.get("count", 0) < 2
+            ):
+                count = retry.get("count", 0) + 1
+                after = local + timedelta(minutes=count)
+                if after.date() == local.date():
+                    marks["preflight_retry"] = {
+                        "cycle": cycle,
+                        "count": count,
+                        "after": after.isoformat(),
+                    }
+                    await self.persist()
+                    return
+            if busan and deadline:
+                # Persist the handoff before the alert or any reauth/reload.
+                # A fresh session must not silently replay this cycle's request.
+                if state.get("status") in (None, "not_sent") and not state.get("last_attempt_day"):
+                    marks["manual_only"] = cycle
+                self._forget_prompts(key, "submission")
+        if deadline:
+            marks["deadline"] = cycle
+            marks.pop("preflight_retry", None)
+        if reminder:
+            marks["reminder"] = date_key
+        await self.persist()
+        self.changed()
+        if error_code:
+            await self.alert(key, error_code)
 
     async def tick(self, now):
         if self._closing or self.tick_lock.locked():
             return
         async with self.tick_lock:
             local = dt_util.as_local(now)
+            new_day = local.date() != self._last_tick_day
+            self._last_tick_day = local.date()
+            dirty = new_day
             for key in self.contracts:
+                estimate = self.estimates[key]
+                before = (estimate.source_last, estimate.gap, key in self.startup_deadlines)
                 self.observe(key)
-                self.sync_model(key)
-                opts = self.options(key)
-                data = self.saved["contracts"][key]
-                marks = data.setdefault("schedule", {})
-                date_key = local.date().isoformat()
-                minute = local.strftime("%H:%M")
-                if (
-                    opts["weekly_enabled"]
-                    and local.weekday() == int(opts["weekly_day"])
-                    and minute == opts["weekly_time"][:5]
-                    and marks.get("weekly") != date_key
-                ):
-                    marks["weekly"] = date_key
-                    await self.persist()
-                    try:
-                        await self.prompt(key)
-                    except GasError as error:
-                        await self.alert(key, str(error))
-                window = self.windows.get(key)
-                if window is None or window.private.get("dynamic_window"):
-                    continue
-                if data.get("submissions", {}).get(window.cycle, {}).get("status") == "confirmed":
-                    continue
-                reminder = (
-                    opts["reminder_enabled"]
-                    and window.start <= date_key < window.end
-                    and minute == opts["reminder_time"][:5]
-                    and marks.get("reminder") != date_key
+                dirty |= before != (
+                    estimate.source_last,
+                    estimate.gap,
+                    key in self.startup_deadlines,
                 )
-                deadline = (
-                    opts["automatic_submission"]
-                    and date_key == window.end
-                    and minute >= opts["deadline_time"][:5]
-                    and marks.get("deadline") != window.cycle
-                )
-                if not (reminder or deadline):
-                    continue
-                # Never catch up as an immediate side effect of installing/options
-                # reload. Wait one scheduler pass (>= 60 seconds), then re-query.
-                if (local - self.ready_at).total_seconds() < 60:
-                    continue
-                mark = "deadline" if deadline else "reminder"
-                try:
-                    fresh = await self.submissions[key].query()
-                    if fresh.cycle != window.cycle or not fresh.is_open(local.date()):
-                        raise GasError("window_closed")
-                    if await self.submissions[key].reconcile(fresh, local):
-                        await self.clear_notifications(key)
-                        continue
-                    if deadline:
-                        await self.submit(key, self.propose(key)["id"])
-                    else:
-                        await self.prompt(key, "submission")
-                except GasError as error:
-                    await self.alert(key, str(error))
-                # The submission manager persists its own write-ahead intent.
-                # Do not suppress restart catch-up merely because a scheduler
-                # started a query and crashed before attempting the operation.
-                marks[mark] = window.cycle if deadline else date_key
+                if new_day:
+                    self.sync_model(key)
+                await self._run_schedule(key, local)
+            # Changes to the source still have a 5 s delayed save. On an idle
+            # meter, checkpoint less often and flush the last observation at STOP.
+            if dirty or (local - self._last_saved) >= timedelta(minutes=10):
                 await self.persist()
-            await self.persist()
-            self.changed()
+            if dirty or local.minute % 5 == 0:
+                self.changed()
 
     async def shutdown(self):
         self._closing = True

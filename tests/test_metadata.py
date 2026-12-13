@@ -31,6 +31,7 @@ def test_manifest_and_translation_schemas():
         "contracts",
         "tariff",
         "source",
+        "pulse",
         "anchor",
         "notifications",
         "policy",

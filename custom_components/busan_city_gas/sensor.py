@@ -65,6 +65,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 class GasSensor(SensorEntity):
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def __init__(self, coordinator, contract_key, description):
         self.coordinator, self.contract_key, self.description = (
@@ -78,6 +79,10 @@ class GasSensor(SensorEntity):
         self._attr_device_class = description.device_class
         self._attr_state_class = description.state_class
         self._attr_suggested_display_precision = 2 if description.unit == "m³" else None
+        if description.key in ("reading", "actual", "usage"):
+            self._attr_suggested_display_precision = max(
+                2, coordinator.reading_precision(contract_key)
+            )
         self._attr_entity_category = EntityCategory.DIAGNOSTIC if description.diagnostic else None
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, contract_key)},
@@ -89,12 +94,12 @@ class GasSensor(SensorEntity):
 
     @property
     def available(self):
-        value = self.coordinator.view(self.contract_key).get(self.description.key)
+        value = self.coordinator.entity_view(self.contract_key).get(self.description.key)
         return value is not None
 
     @property
     def native_value(self):
-        value = self.coordinator.view(self.contract_key).get(self.description.key)
+        value = self.coordinator.entity_view(self.contract_key).get(self.description.key)
         if value is None:
             return None
         if self.description.device_class in (SensorDeviceClass.DATE, SensorDeviceClass.TIMESTAMP):
@@ -104,12 +109,14 @@ class GasSensor(SensorEntity):
                 datetime if self.description.device_class == SensorDeviceClass.TIMESTAMP else date
             ).fromisoformat(value)
         if self.description.unit:
+            if self.description.key == "projected_usage":
+                return Decimal(str(value)).quantize(Decimal("0.01"))
             return Decimal(str(value))
         return value
 
     @property
     def extra_state_attributes(self):
-        view = self.coordinator.view(self.contract_key)
+        view = self.coordinator.entity_view(self.contract_key)
         if self.description.key == "average":
             return {
                 "days_used": view["average_days"],
@@ -119,10 +126,12 @@ class GasSensor(SensorEntity):
         if self.description.key == "reading":
             return {
                 "origin": view["origin"],
-                "physical_calibration_required": view["gap"]
+                "physical_calibration_required": (view["gap"] or view["adjustment_pending"])
                 if view["source_configured"]
                 else view["reading"] is None,
                 "source_waiting": view["source_waiting"],
+                "adjustment_pending": view["adjustment_pending"],
+                "pulse_m3": view["pulse_m3"],
                 **{
                     key: view.get(key)
                     for key in (
@@ -140,9 +149,30 @@ class GasSensor(SensorEntity):
                 "quality": view["quality"],
                 "tariff_effective": view.get("tariff_effective"),
                 "factors_source": view.get("factors_source"),
+                "period_end": view.get("period_end"),
+                "period_closed": view.get("period_closed", False),
+            }
+        if self.description.key in ("usage", "projected_usage"):
+            return {
+                "period_end": view.get("period_end"),
+                "period_closed": view.get("period_closed", False),
             }
         if self.description.key == "submission_status":
-            return {"submission_locked": view["submission_locked"], "accepted": view["accepted"]}
+            return {
+                name: view[name]
+                for name in (
+                    "submission_locked",
+                    "submission_blocked",
+                    "accepted",
+                    "confirmation_source",
+                    "reauth_required",
+                    "manual_only",
+                    "submission_error",
+                    "automatic_submission",
+                    "deadline_time",
+                    "reminder_time",
+                )
+            }
         return None
 
     async def async_added_to_hass(self):

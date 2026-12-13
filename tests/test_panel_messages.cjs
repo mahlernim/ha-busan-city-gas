@@ -281,3 +281,47 @@ test('dynamic permission does not invent a utility deadline',()=>{
  assert.match(text,/마감일은 제공되지/);
  assert.ok(!text.includes('미확인부터'));
 });
+
+
+test('Busan displays absolute integer and expiry before action',()=>{
+ const row={provider_id:'busan', supports_submission:true, window_open:true, automatic_submission:true, deadline_time:'21:55',reminder_time:'21:45',submission_blocked:true, reading:'52.99', local_reading:'52.99',submission_value:52, reauth_required:true};
+ const html=renderRow(row,true);
+ assert.match(html,/52\.99 m³/);
+ assert.match(html,/제출할 정수 지침 <strong>52 m³/);
+ assert.match(html,/다시 인증하기/);
+ assert.match(html,/마감일까지 미제출 시 매일 21:45/);
+ assert.match(html,/마감일 21:55/);
+ assert.match(html,/data-action="submit"[^>]*disabled/);
+ assert.doesNotMatch(renderRow(row,false),/다시 인증하기<\/a>/);
+ const handoff=renderRow({...row,manual_only:true,reauth_required:false});
+ assert.match(handoff,/이번 접수 기간은 직접 승인 필요/);
+ assert.doesNotMatch(handoff,/마감일 21:55/);
+});
+test('pending adjustment explains verification and hides any untrusted message',()=>{
+ const html=renderRow({adjustment_pending:true,error:'never-display-this-internal-code',source_configured:true});
+ assert.match(html,/임시 조정 중/);
+ assert.doesNotMatch(html,/never-display-this-internal-code/);
+});
+test('old period is identified explicitly and billed differences are visible',()=>{
+ const html=renderRow({period_closed:true,period_start:'2026-08-18',period_end:'2026-09-17',bills:[{month:'202609',reading_difference:{submitted:'40',billed:'38'}}]});
+ assert.match(html,/종료일 기준 추정치/);
+ assert.match(html,/제출 기록 40 m³ · 고지 지침 38 m³/);
+});
+
+
+test('a one-litre counter shows the last digit and keeps it on confirmation',async()=>{
+ const row={key:'a', entry_id:'test',source_configured:true, pulse_m3:'0.001',reading:'35.999',local_reading:'35.999',actual:'35.999',submission_value:35,supports_submission:true};
+ const html=renderRow(row);
+ assert.match(html,/35\.999 m³/);
+ assert.match(html,/펄스 보정 · 1회당 1 L/);
+ assert.match(html,/step="0\.001"/);
+ assert.match(html,/제출할 정수 지침 <strong>35 m³/);
+ const panel=Object.create(context.Panel.prototype);
+ panel.rows=[row]; panel.render=()=>{}; panel.load=async()=>{};
+ const calls=[];
+ panel.apply=async(value,physical)=>{calls.push([value,physical]);};
+ await panel.act("confirm");
+ await panel.act("minus");
+ assert.deepEqual(calls,[['35.999',true],['35.899',false]]);
+ assert.doesNotMatch(renderRow({...row,pulse_m3:'0'}),/펄스 보정/);
+});

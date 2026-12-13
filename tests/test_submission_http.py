@@ -144,6 +144,24 @@ class FakePortal:
             return web.json_response({"success": False})
         if self.mode == "alternate_provider_rejection":
             return web.json_response({"responseCode": "FAIL", "inputYn": "N"})
+        if self.mode == "not_finite":
+            return web.Response(text='{"value":NaN}')
+        if self.mode == "duplicate_result":
+            return web.Response(text='{"result":"N","result":"Y"}')
+        if self.mode == "list_error":
+            return web.json_response({"result": "Y", "messages": ["저장이 불가능합니다."]})
+        if self.mode == "already_reported":
+            return web.json_response({"resultText": "이미 입력된 지침입니다."})
+        if self.mode == "localized_message":
+            return web.json_response({"안내": "자가검침 기간이 아닙니다."})
+        if self.mode == "failure_message":
+            return web.json_response({"message": "save failed"})
+        if self.mode == "conflicting_success":
+            return web.json_response({"result": "Y", "msg": "저장에 실패했습니다."})
+        if self.mode == "positive_message":
+            return web.json_response({"message": "검침값 등록 완료"})
+        if self.mode == "nested_error":
+            return web.json_response({"result": "Y", "data": {"errorCode": "E"}})
         if self.mode == "oversize":
             return web.Response(body=b"x" * (submission_transport.MAX_RESPONSE_BYTES + 1))
         if self.mode == "chunked":
@@ -268,7 +286,6 @@ async def test_expired_form_session_blocks_submission(fake_portal):
     assert saved[-1][window.cycle]["status"] == "not_sent"
 
 
-
 async def test_repeated_login_redirect_stops_before_write(fake_portal):
     fake, client = fake_portal
     manager, proposal, window, _ = await manager_for(fake, client)
@@ -352,7 +369,7 @@ async def test_explicit_Y_completes_even_when_readback_is_empty_or_fails(
         assert len(fake.payloads) == 1
 
 
-@pytest.mark.parametrize("mode", ["optimistic_ack", "optimistic_empty_signals"])
+@pytest.mark.parametrize("mode", ["optimistic_ack", "optimistic_empty_signals", "positive_message"])
 async def test_busan_error_free_valid_200_is_optimistically_confirmed(fake_portal, mode):
     fake, client = fake_portal
     fake.mode = mode
@@ -366,6 +383,31 @@ async def test_busan_error_free_valid_200_is_optimistically_confirmed(fake_porta
     assert result["acknowledgement_matcher"] == "busan_http_200_optimistic"
     assert result["receipt_in_latest_read"] is False
     assert manager.state[window.cycle]["status"] == "confirmed"
+    assert len(fake.payloads) == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "failure_message",
+        "conflicting_success",
+        "nested_error",
+        "not_finite",
+        "duplicate_result",
+        "list_error",
+        "already_reported",
+        "localized_message",
+    ],
+)
+async def test_busan_negative_message_never_claims_success_or_reposts(fake_portal, mode):
+    fake, client = fake_portal
+    fake.mode = mode
+    manager, proposal, window, _ = await manager_for(fake, client)
+    for _ in range(2):
+        with pytest.raises(GasError, match="submission_uncertain"):
+            await manager.submit(proposal["id"], NOW, lambda *_: None)
+    assert manager.state[window.cycle]["status"] == "uncertain"
+    assert "failed" not in str(manager.state)
     assert len(fake.payloads) == 1
 
 

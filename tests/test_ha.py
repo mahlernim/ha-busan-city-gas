@@ -231,6 +231,7 @@ async def test_deadline_catchup_once_and_query_before_submit(hass):
             "deadline_time": "00:00:00",
         },
     )
+    runtime.client.authenticated = True
     now = dt_util.now()
     runtime.ready_at = now - timedelta(minutes=5)
     key = CONTRACT.key
@@ -263,6 +264,7 @@ async def test_already_submitted_suppresses_deadline(hass):
             "deadline_time": "00:00:00",
         },
     )
+    runtime.client.authenticated = True
     now = dt_util.now()
     runtime.ready_at = now - timedelta(minutes=5)
     window = MeterWindow(

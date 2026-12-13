@@ -211,10 +211,22 @@ def bill_from_html(html: str, month: str | None = None) -> Bill:
     due = None
     for tr in soup.select("tr"):
         row = cells(tr)
-        if len(row) == 2 and row[0] in ("납기일", "납부기한"):
-            match = re.search(r"20\d{2}[./-]\d{2}[./-]\d{2}", row[1])
+        for label, value in zip(row, row[1:]):
+            if re.sub(r"\s+", "", label).rstrip(":") not in (
+                "납기일",
+                "납부기한",
+                "납부마감일",
+                "납부기일",
+            ):
+                continue
+            match = re.search(
+                r"(?<!\d)(20\d{2})\s*[./년-]\s*(\d{1,2})\s*[./월-]\s*(\d{1,2})(?!\d)", value
+            )
             if match:
-                due = portal_date(match[0])
+                try:
+                    due = date(*map(int, match.groups())).isoformat()
+                except ValueError:
+                    continue  # A malformed optional date must not discard a valid invoice.
     bill = Bill(
         selected, str(decimal(summary["합계"])), segments, str(base), price_lines, due, unsupported
     )

@@ -3,13 +3,14 @@
 No payload, member name or address is persisted or included in exceptions.
 Only provider-scoped business acknowledgements count as registration. Busan is
 the narrow exception: its current-month receipt cannot be queried, so a valid
-HTTP 200 JSON object with no non-empty outcome/error is an optimistic acknowledgement.
+HTTP 200 JSON object without failure signals is an optimistic acknowledgement.
 A later matching readback remains stronger evidence where one is available.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -83,37 +84,51 @@ def match_submission_acknowledgement(
     return SubmissionAcknowledgement(matcher.name)
 
 
+_FAILURE_MESSAGE = re.compile(
+    r"실패|오류|에러|불가|거절|거부|잘못|불일치|미처리|초과|만료|로그인|재인증|인증\s*(?:필요|후)|"
+    r"이미.{0,15}(?:제출|입력|등록|처리|접수)|기간.{0,8}(?:아닙|종료|지났)|중복|"
+    r"(?:등록|저장|처리|접수|제출|입력|확인).{0,12}(?:않|못|없|안\s*됩)|다시\s*시도|"
+    r"\b(?:fail(?:ure|ed|s)?|errors?|invalid|denied|reject(?:ed)?|expired|unauthorized|"
+    r"forbidden|exception|timeout|login|required|unsuccessful|not\s+(?:saved|accepted|submitted))\b",
+    re.IGNORECASE,
+)
+
+
 def _busan_response_has_ambiguous_signal(payload: dict) -> bool:
-    """Reject an unknown outcome or a populated error signal from optimistic success."""
-    for field in (
-        "result",
-        "success",
-        "ok",
-        "status",
-        "code",
-        "inputYn",
-        "responseCode",
-        "E_RETCD",
-    ):
-        outcome = payload.get(field)
-        if outcome is None:
+    """Check both business codes and text, even when a concurrent field says Y."""
+    outcomes = {
+        "result": {"Y", "SUCCESS", "OK"},
+        "success": {"TRUE", "Y", "1"},
+        "ok": {"TRUE", "Y", "1"},
+        "status": {"SUCCESS", "OK", "200"},
+        "code": {"200", "OK", "SUCCESS"},
+        "inputyn": {"Y"},
+        "responsecode": {"OK", "200"},
+        "eretcd": {"S"},
+    }
+    for field, value in payload.items():
+        if value is None or value == [] or value == {}:
             continue
-        if isinstance(outcome, str) and not outcome.strip():
+        name = field.replace("_", "").lower()
+        text = str(value).strip()
+        if not text:
             continue
-        if isinstance(outcome, (list, dict, tuple)) and not outcome:
-            continue
-        # Known result=Y/N was handled by match_submission_acknowledgement().
-        # Any other populated outcome, including False or 0, is not evidence.
-        return True
-    for field in ("error", "errorCode", "errCd"):
-        value = payload.get(field)
-        if value is None or value is False or value == 0:
-            continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        if isinstance(value, (list, dict, tuple)) and not value:
-            continue
-        return True
+        if name in outcomes and text.upper() not in outcomes[name]:
+            return True
+        if name.startswith(("error", "err", "fail")) and text.upper() not in {"0", "FALSE"}:
+            return True
+        if isinstance(value, str) and _FAILURE_MESSAGE.search(text):
+            return True
+        if isinstance(value, list) and any(
+            isinstance(item, str) and _FAILURE_MESSAGE.search(item) for item in value
+        ):
+            return True
+        if isinstance(value, dict) and _busan_response_has_ambiguous_signal(value):
+            return True
+        if isinstance(value, list) and any(
+            _busan_response_has_ambiguous_signal(item) for item in value if isinstance(item, dict)
+        ):
+            return True
     return False
 
 
@@ -193,6 +208,19 @@ def build_payload(
     }
 
 
+def _reject_nonfinite(token):
+    raise ValueError("Invalid JSON number")
+
+
+def _unambiguous_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate response field")
+        result[key] = value
+    return result
+
+
 async def send_once(
     session,
     base_url: str,
@@ -224,15 +252,19 @@ async def send_once(
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise SubmissionUncertain("submission_uncertain")
             try:
-                result = json.loads(raw)
-            except (ValueError, UnicodeError):
+                result = json.loads(
+                    raw, parse_constant=_reject_nonfinite, object_pairs_hook=_unambiguous_object
+                )
+            except (ValueError, UnicodeError, RecursionError):
                 raise SubmissionUncertain("submission_uncertain") from None
             if not isinstance(result, dict):
                 raise SubmissionUncertain("submission_uncertain")
             acknowledgement = match_submission_acknowledgement(result, (RESULT_Y_N,))
+            if optimistic_busan and _busan_response_has_ambiguous_signal(result):
+                return None
             if acknowledgement is not None:
                 return acknowledgement
-            if optimistic_busan and not _busan_response_has_ambiguous_signal(result):
+            if optimistic_busan:
                 return SubmissionAcknowledgement("busan_http_200_optimistic")
             return None
     except (aiohttp.ClientError, TimeoutError):
