@@ -1,14 +1,17 @@
 """Integration defaults; write availability is not evidence of live validation."""
 
 DOMAIN = "busan_city_gas"
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 PANEL_PATH = "busan-city-gas"
 EVENT_UPDATED = f"{DOMAIN}_updated"
 BASE_URL = "https://ebpp.skens.com"
 # Emergency release switch. All period/auth/receipt checks still apply when enabled.
 SUBMISSION_ENABLED = True
+# The disabled value is stored as a string, like the choices in the HA selector.
+PULSE_SIZES_M3 = ("0.001", "0.01", "0.1", "1")
 DEFAULT_OPTIONS = {
     "source_entity": "",
+    "pulse_m3": "0",
     "recipients": [],
     "weekly_enabled": False,
     "weekly_day": 5,

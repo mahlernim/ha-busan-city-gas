@@ -41,10 +41,12 @@ const errors = {
   operation_failed: "요청 처리 결과를 확인하지 못했습니다. 공식 정보와 접수 내역을 먼저 확인하세요. 제출을 요청했다면 확인 없이 재전송하지 마세요.",
 };
 
+const readingDigits = r => r.pulse_m3 === "0.001" ? 3 : 2;
 const shortDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value || "") ? `${Number(value.slice(5,7))}월 ${Number(value.slice(8,10))}일` : "미확인";
 const modelLabel = r => r.source_configured ? "실측 기준 + 센서 증가량" : ({historical:"과거 사용량 기반 추정",historical_blend:"과거 사용량 + 실측 추세 반영",recent_physical:"최근 실측 추세 기반 추정"}[r.estimation_method] || "추정 자료 확인 필요");
-const modelMessage = r => r.source_waiting ? errors.source_waiting : r.source_configured ? (r.gap ? "측정 공백 또는 초기화가 있습니다. 자동 제출 전에 실측 보정이 필요합니다." : "") : ({anchor_required:"계량기 기준값이 없습니다. 현재 계량기의 실제 숫자를 입력해 주세요.",insufficient_data:"추정 자료가 부족합니다. 실제 숫자는 기록할 수 있지만 증가 속도는 아직 계산할 수 없습니다.",learning_pending:"과거 사용량으로 추정 중입니다. 7일 이상 간격의 실측 기록이 쌓이면 최근 사용 추세도 반영합니다."}[r.estimation_status] || "");
+const modelMessage = r => r.source_waiting ? errors.source_waiting : r.adjustment_pending ? "임시 조정 중입니다. 계량기와 숫자가 맞으면 ‘맞음’을 눌러야 제출할 수 있습니다." : r.source_configured ? (r.gap ? "측정 공백 또는 초기화가 있습니다. 자동 제출 전에 실측 보정이 필요합니다." : "") : ({anchor_required:"계량기 기준값이 없습니다. 현재 계량기의 실제 숫자를 입력해 주세요.",insufficient_data:"추정 자료가 부족합니다. 실제 숫자는 기록할 수 있지만 증가 속도는 아직 계산할 수 없습니다.",learning_pending:"과거 사용량으로 추정 중입니다. 7일 이상 간격의 실측 기록이 쌓이면 최근 사용 추세도 반영합니다."}[r.estimation_status] || "");
 const submissionValue = r => {
+  if(Number.isInteger(r.submission_value)) return r.submission_value;
   if(r.local_reading === null || r.local_reading === undefined || r.local_reading === "") return null;
   const value = Number(r.local_reading);
   return Number.isFinite(value) ? Math.trunc(value) : null;
@@ -68,6 +70,7 @@ const windowMessage = r => {
   const period = `${shortDate(r.window_start)}부터 ${shortDate(r.window_end)}까지`;
   if(revisionAvailable(r)) return responseBasedCompletion(r) ? `공급사 응답을 기준으로 ${number(r.accepted)} m³ 제출 완료로 기록했습니다. 당월 접수값은 공급사 조회에서 확인할 수 없습니다. 접수 기간 중에는 현재 값 ${number(submissionValue(r),0)} m³로 수정 제출할 수 있습니다.` : `이번 주기는 ${number(r.accepted)} m³로 접수되었습니다. 접수 기간 중에는 현재 값 ${number(submissionValue(r),0)} m³로 수정 제출할 수 있습니다.`;
   if(r.submission_status === "confirmed") return responseBasedCompletion(r) ? `공급사 응답을 기준으로 ${number(r.accepted)} m³ 제출 완료로 기록했습니다. 당월 접수값은 공급사 조회에서 확인할 수 없습니다. 다시 제출할 필요가 없습니다.` : `이번 주기는 ${number(r.accepted)} m³로 접수가 확인되었습니다. 다시 제출할 필요가 없습니다.`;
+  if(r.reauth_required && !["pending","uncertain"].includes(r.submission_status)) return "인증이 만료되었습니다. 통합 설정에서 다시 인증하고 전용 화면에서 제출을 승인해 주세요.";
   if(r.submission_error) return errorMessage({code:r.submission_error}, r);
   if(["pending","uncertain"].includes(r.submission_status)) return "이전 제출의 접수 여부를 확인해야 합니다. 성공 또는 실패가 확정되지 않았으므로 다시 전송하지 않습니다. 도시가스 공급사 홈페이지에서 접수 내역을 확인해 주세요.";
   const status = r.window_status || (r.window_open ? "open" : (r.today && r.window_start && r.today < r.window_start ? "before" : "unknown"));
@@ -124,11 +127,15 @@ class BusanCityGasPanel extends HTMLElement {
     return this._hass.callWS({type:`busan_city_gas/${action}`, entry_id:row.entry_id, key:row.key, ...extra});
   }
   async load() {
-    if(this.loading) return;
+    if(this.loading) { this.reloadPending = true; return; }
     this.loading = true;
     try {this.rows = await this._hass.callWS({type:"busan_city_gas/list"});}
     catch(e) {this.message = errors[e.code] || "정보를 불러오지 못했습니다.";}
-    finally {this.loading = false; this.render();}
+    finally {
+      this.loading = false;
+      this.render();
+      if(this.reloadPending) {this.reloadPending = false; await this.load();}
+    }
   }
   async apply(reading, physical, extra = {}) {
     try {
@@ -193,9 +200,9 @@ class BusanCityGasPanel extends HTMLElement {
         let value;
         let physical = true;
         if(action === "plus" || action === "minus") {
-          value = (Number(row.local_reading) + (action === "plus" ? 0.1 : -0.1)).toFixed(2);
+          value = (Number(row.local_reading) + (action === "plus" ? 0.1 : -0.1)).toFixed(readingDigits(row));
           physical = false;
-        } else if(action === "confirm") {value = number(row.local_reading, 1).replaceAll(",", "");}
+        } else if(action === "confirm") {value = number(row.local_reading, readingDigits(row)).replaceAll(",", "");}
         else {
           if(!this.draft.trim()) throw {code:"invalid_number"};
           value = this.draft;
@@ -231,37 +238,41 @@ class BusanCityGasPanel extends HTMLElement {
     ${r ? `
       ${r.refreshing ? `<section role="status" aria-live="polite"><strong>공식 정보 조회 중</strong><p>${esc(r.refresh_progress)}</p><small>이미 불러온 검침값과 요금은 사용할 수 있습니다. 조회 완료 시 자동으로 갱신됩니다.</small></section>` : ""}
       <section><small>${esc(r.provider_name)} · ${esc(r.label)} · ${esc(modelLabel(r))}</small>
-      <div class="big">${fmt(r.reading)}</div><div class="muted">마지막 실측 ${fmt(r.actual)} · ${esc(r.actual_at || "아직 없음")}</div>
+      <div class="big">${number(r.reading,readingDigits(r))} m³</div>
+      ${r.source_configured && Number(r.pulse_m3) > 0 ? `<small>펄스 보정 · 1회당 ${number(Number(r.pulse_m3)*1000,0)} L</small>` : ""}
+      ${submissionValue(r) !== null && r.supports_submission ? `<p>제출할 정수 지침 <strong>${number(submissionValue(r),0)} m³</strong></p>` : ""}<div class="muted">마지막 실측 ${number(r.actual,readingDigits(r))} m³ · ${esc(r.actual_at || "아직 없음")}</div>
       ${modelMessage(r) ? `<p class="warning">${esc(modelMessage(r))}</p>` : ""}
       <div class="actions">${button("confirm","맞음",r.local_reading === null)}${button("plus","+0.1",r.local_reading === null)}${button("minus","−0.1",r.local_reading === null)}</div>
-      <label for="reading">현재 계량기에 보이는 숫자 (m³)</label><input id="reading" inputmode="decimal" type="number" step="0.1" min="0" max="99999" value="${esc(this.draft)}" placeholder="예: 35.0">
+      <label for="reading">현재 계량기에 보이는 숫자 (m³)</label><input id="reading" inputmode="decimal" type="number" step="${readingDigits(r) === 3 ? "0.001" : "0.01"}" min="0" max="99999" value="${esc(this.draft)}" placeholder="예: 35.0">
       <div class="actions">${button("apply","보정하기")}</div>
       <small>숫자만 입력하면 적용되지 않습니다. ±0.1은 추정값 조정이며 실측 확인과 구분됩니다.</small>
       <details><summary>계량기를 교체했나요?</summary><p>위에 새 계량기 숫자를 입력한 뒤 기준을 재설정하세요.</p>${button("replace","새 계량기 기준 설정")}</details></section>
-      <section><h2>가스요금</h2><div class="grid"><div><small>최근 확정 고지금액</small><div class="metric">${fmt(r.billed_amount,"원")}</div></div><div><small>이번 청구기간 예상액</small><div class="metric">${fmt(r.projected_amount,"원")}</div></div><div><small>현재까지 예상액</small><div class="metric">${fmt(r.accrued_amount,"원")}</div></div><div><small>${r.source_configured ? "최근 14일 사용일 평균" : "추정 일사용량"}</small><div class="metric">${number(r.source_configured ? r.average : r.estimated_daily_usage,2)} m³/일</div></div></div>
-      <p>현재까지 사용량 ${fmt(r.usage)} · 기간 전체 예상 ${fmt(r.projected_usage)}</p>
+      <section><h2>가스요금</h2><div class="grid"><div><small>최근 확정 고지금액</small><div class="metric">${fmt(r.billed_amount,"원")}</div></div><div><small>이번 청구기간 예상액</small><div class="metric">${fmt(r.projected_amount,"원")}</div></div><div><small>${r.period_closed ? "종료일 기준 예상액" : "현재까지 예상액"}</small><div class="metric">${fmt(r.accrued_amount,"원")}</div></div><div><small>${r.source_configured ? "최근 14일 사용일 평균" : "추정 일사용량"}</small><div class="metric">${number(r.source_configured ? r.average : r.estimated_daily_usage,2)} m³/일</div></div></div>
+      <p>${r.period_closed ? "종료일 기준 사용량" : "현재까지 사용량"} ${fmt(r.usage)} · 기간 전체 예상 ${fmt(r.projected_usage)}</p>
       ${r.due_date ? `<p>최근 고지서 납기일 ${esc(r.due_date)} · 고지 사용량 ${fmt(r.billed_usage)}</p>` : ""}
       <p class="muted">${r.source_configured ? `최근 14일 중 ${r.average_days}일 기준 · 사용량 0인 날과 불완전한 날 제외` : `실측 학습 기간 ${number(r.learning_days || 0)}일 · 최근 실측 비중 ${number(Number(r.recent_weight || 0)*100,0)}% · 모델 기반 추정`}</p><small>예상액은 확정 청구액이 아닙니다. 최신 확인 계수·요율을 사용하며 할인·정산은 다를 수 있습니다.</small>
-      ${r.period_start ? `<p>예상 사용기간 ${esc(r.period_start)} ~ ${esc(r.period_end)} (종료 예정)</p>` : '<p class="muted">청구 시작 기준·예정 종료일을 확인하기 전에는 기간 사용량과 예상 요금이 준비 중으로 표시됩니다.</p>'}</section>
+      ${r.period_start ? `<p>예상 사용기간 ${esc(r.period_start)} ~ ${esc(r.period_end)} ${r.period_closed ? "· 종료일 기준 추정치입니다. 현재 계량기 지침은 계속 갱신됩니다." : "(종료 예정)"}</p>` : '<p class="muted">청구 시작 기준·예정 종료일을 확인하기 전에는 기간 사용량과 예상 요금이 준비 중으로 표시됩니다.</p>'}</section>
       <section><h2>자가검침</h2><p>${r.supports_deadline === false ? "현재 접수 가능 여부를 실시간 확인합니다. 마감일 정보는 제공되지 않습니다." : `입력 기간 ${esc(r.window_start || "확인 중")} ~ ${esc(r.window_end || "확인 중")}`}</p>
       <p role="status">${esc(windowMessage(r))}</p>
       <p>상태: ${esc(r.submission_status === "confirmed" && responseBasedCompletion(r) ? "공급사 응답 기준 완료" : ({not_submitted:"미제출",pending:"처리 중",uncertain:"접수 확인 필요",confirmed:"접수 확인됨",rejected:"서버 저장 실패 응답",not_sent:"전송 전 중단"})[r.submission_status] || r.submission_status)}${r.accepted != null ? ` · ${responseBasedCompletion(r) ? "응답 확인값" : "조회된 접수값"} ${fmt(r.accepted)}` : ""}</p>
-      ${r.submission_proposed != null ? `<p>마지막 요청값 ${fmt(r.submission_proposed)} · ${esc(r.submission_attempted_at || "시각 미확인")}</p>` : ""}
+      ${r.submission_proposed != null ? `<p>${r.submission_status === "not_sent" ? "전송 전 중단된 값" : "마지막 요청값"} ${fmt(r.submission_proposed)} · ${esc(r.submission_attempted_at || "시각 미확인")}</p>` : ""}
       ${r.accepted_checked_at ? `<p class="muted">접수 상태 확인 시각 ${esc(r.accepted_checked_at)} · 이번 조회값 ${r.submission_observed != null ? fmt(r.submission_observed) : "미확인"}</p>` : ""}
       ${r.submission_status === "confirmed" && r.receipt_in_latest_read === false ? `<p class="warning">${esc(receiptMessage(r))}</p>` : ""}
       ${r.provider_family === "gasapp" && (r.service_registration_required || r.channel_change_required) ? this._hass?.user?.is_admin ? `<p>${esc(r.service_registration_required ? errors.service_registration_required : errors.channel_change_required)}</p><div class="actions">${r.service_registration_required ? button("register","자가검침 서비스 가입") : button("channel","가스앱으로 접수 채널 변경")}</div>` : `<p>${r.service_registration_required ? "가스앱 자가검침 서비스 가입이 필요합니다." : "자가검침 접수 채널을 가스앱으로 변경해야 합니다."} Home Assistant 관리자에게 요청해 주세요.</p>` : ""}
       <div class="actions">${button("check",r.submission_checking ? "제출 내역 확인 중…" : "제출 내역 확인",r.submission_checking)}</div>
       <small>접수 내역만 조회합니다. 검침값 제출·재전송 및 고지서 재조회는 하지 않습니다.</small>
       ${r.submission_locked ? '<p class="warning">현재 제출 기능이 중지되어 있습니다. 필요한 자가검침은 홈페이지에서 직접 해주세요.</p>' : ""}
-      <p>마감일 자동 제출: ${r.supports_deadline === false ? "마감일 정보 미제공" : r.automatic_submission ? "켜짐" : "꺼짐"}</p>
+      <p>마감일 자동 제출 · ${r.supports_deadline === false ? "마감일 정보 미제공" : r.automatic_submission ? r.manual_only && r.submission_status !== "confirmed" ? "이번 접수 기간은 직접 승인 필요" : "켜짐" : "꺼짐"}</p>
+      ${r.provider_id === "busan" && r.submission_status !== "confirmed" ? `<p class="muted">${r.reminder_time ? `마감일까지 미제출 시 매일 ${esc(r.reminder_time)}에 알려드립니다. ` : ""}${r.automatic_submission && !r.manual_only ? `마감일 ${esc(r.deadline_time)}에 인증이 유효하고 검침값이 확인된 경우에만 자동 제출합니다. 이때 인증이 필요하면 자동 제출을 멈춥니다.` : ""}</p>` : ""}
+      ${r.reauth_required && this._hass?.user?.is_admin ? '<p><a href="/config/integrations/integration/busan_city_gas">통합 설정에서 다시 인증하기</a></p>' : ""}
       ${r.automatic_submission_needs_confirmation ? '<p class="warning">이전 버전의 자동 제출 설정은 실행하지 않습니다. 사용하려면 통합 설정의 제출 정책에서 다시 켜고 저장해 주세요.</p>' : ""}
       <div class="actions">${sameSubmissionValue(r) ? button("submit","이미 같은 값으로 제출됨",true) : r.submission_status === "confirmed" && !revisionAvailable(r) ? "" : button("submit",revisionAvailable(r) ? "수정 제출" : "현재 값 제출",r.supports_submission === false || r.service_registration_required || r.channel_change_required || r.submission_locked || !r.window_open || ["pending","uncertain"].includes(r.submission_status) || (r.submission_blocked && r.submission_status !== "confirmed"))}${button("test","알림 테스트")}${this._hass?.user?.is_admin ? button("refresh",r.refreshing ? "정보 업데이트 중…" : "요금·검침 정보 업데이트",r.refreshing) : ""}</div>
       <p class="muted">정보 업데이트는 요금·접수 기간·검침 상태를 조회합니다. 보관된 과거 고지서는 재사용하며 검침값을 제출하지 않습니다.</p>
       <small>알림 발송 요청 ${r.notification.requested_count || 0}대 · 수신 확인 ${r.notification.received_count || 0}명</small>
-      ${r.error ? `<p class="warning">공식 조회가 최신 상태가 아닙니다: ${esc(r.error)}</p>` : ""}<p class="muted">마지막 공식 조회 ${esc(r.last_refresh || "아직 없음")}</p>
-      ${r.meter_error ? `<p class="warning">${esc(errorMessage({code:r.meter_error},r))}</p>` : ""}
+      ${r.error && !r.reauth_required ? `<p class="warning">공식 조회 지연 · ${esc(errorMessage({code:r.error},r))}</p>` : ""}<p class="muted">마지막 공식 조회 ${esc(r.last_refresh || "아직 없음")}</p>
+      ${r.meter_error && !r.reauth_required ? `<p class="warning">${esc(errorMessage({code:r.meter_error},r))}</p>` : ""}
       ${this._hass?.user?.is_admin ? '<a href="/config/integrations/integration/busan_city_gas">센서·알림·제출 설정 변경</a>' : ""}</section>
-      <section><h2>고지서 이력</h2>${r.history_errors?.length ? '<p class="warning">일부 고지서 상세·검침 이력을 불러오지 못했습니다. 표시된 요금과 보관된 기록을 확인하고 나중에 정보를 업데이트해 주세요. 누락된 자료가 있으면 추정이 제한될 수 있습니다.</p>' : ""}<div class="scroll"><table><thead><tr><th>청구월</th><th>사용량</th><th>고지금액</th></tr></thead><tbody>${r.bills.map(b => `<tr><td>${esc(b.month)}</td><td>${fmt(b.usage)}</td><td>${fmt(b.amount,"원")}</td></tr>`).join("")}</tbody></table></div>
+      <section><h2>고지서 이력</h2>${r.history_errors?.length ? '<p class="warning">일부 고지서 상세·검침 이력을 불러오지 못했습니다. 표시된 요금과 보관된 기록을 확인하고 나중에 정보를 업데이트해 주세요. 누락된 자료가 있으면 추정이 제한될 수 있습니다.</p>' : ""}<div class="scroll"><table><thead><tr><th>청구월</th><th>사용량</th><th>고지금액</th></tr></thead><tbody>${r.bills.map(b => `<tr><td>${esc(b.month)}${b.reading_difference ? `<br><small class="warning">제출 기록 ${fmt(b.reading_difference.submitted)} · 고지 지침 ${fmt(b.reading_difference.billed)}</small>` : ""}</td><td>${fmt(b.usage)}</td><td>${fmt(b.amount,"원")}</td></tr>`).join("")}</tbody></table></div>
       <details><summary>보정·제출 이력</summary>${r.history.slice(0,30).map(h => `<p>${esc(h.at)} · ${esc(({physical:"실측 보정",adjustment:"추정 조정",submitted:"제출",source_reset:"센서 초기화"})[h.kind] || h.kind)} ${h.value ? fmt(h.value) : ""}</p>`).join("") || '<p class="muted">아직 이력이 없습니다.</p>'}</details></section>
     ` : '<section>표시할 계약이 없습니다. 통합을 설정하거나 담당자 권한을 확인해 주세요.</section>'}</main>`;
     if(focusedId) this.shadowRoot.getElementById(focusedId)?.focus({preventScroll:true});

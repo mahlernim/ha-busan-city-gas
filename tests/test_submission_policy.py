@@ -22,6 +22,7 @@ async def test_upgrade_consent_and_deadline(hass, confirmed):
             "deadline_time": "00:00:00",
         },
     )
+    runtime.client.authenticated = True
     now = dt_util.now()
     runtime.ready_at = now - timedelta(minutes=5)
     key = CONTRACT.key

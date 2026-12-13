@@ -26,6 +26,17 @@ def trunc(value: Decimal, places: int = 0) -> Decimal:
     return value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN)
 
 
+def pulse_volume(value: Decimal, step: Decimal) -> Decimal:
+    """Remove small float drift only near whole counts of a configured pulse."""
+    if step <= 0 or value <= 0:
+        return value
+    nearest = (value / step).to_integral_value() * step
+    tolerance = min(step / 20, Decimal("0.0005"))
+    if nearest > 0 and abs(value - nearest) <= tolerance:
+        return nearest
+    return value
+
+
 @dataclass
 class Segment:
     start: str
@@ -196,7 +207,21 @@ class Estimate:
         day = self.days.setdefault(now.date().isoformat(), {"volume": "0", "complete": False})
         day.update(complete=False, invalid=True)
 
-    def observe(self, raw: Any, now: datetime) -> None:
+    @property
+    def adjustment_pending(self) -> bool:
+        for event in reversed(self.history):
+            if event.get("kind") in ("physical", "adjustment"):
+                return event["kind"] == "adjustment"
+        return False
+
+    def observe(
+        self,
+        raw: Any,
+        now: datetime,
+        *,
+        pulse_m3: Decimal | None = None,
+        changed_at: datetime | None = None,
+    ) -> None:
         try:
             current = decimal(raw)
         except GasError:
@@ -214,20 +239,41 @@ class Estimate:
                 delta = current
                 self.invalidate(now)
                 self.record("source_reset", now)
-            if self.value is not None:
-                self.value = str(decimal(self.value) + delta)
+            if pulse_m3:
+                delta = pulse_volume(delta, pulse_m3)
             if prior_at.date() != now.date():
-                # Intervals crossing midnight cannot be assigned to a day unless
-                # a midnight checkpoint observed the same source value.
+                # A timestamped first pulse after midnight belongs to the new day.
+                # A missing checkpoint, restart gap or unlocated delta is ambiguous.
+                continuous = (
+                    not self.gap
+                    and prior_at.date() + timedelta(days=1) == now.date()
+                    and 0 < (now - prior_at).total_seconds() <= 120
+                    and (
+                        delta == 0
+                        or (
+                            pulse_m3 is not None
+                            and pulse_m3 > 0
+                            and delta % pulse_m3 == 0
+                            and changed_at is not None
+                            and prior_at < changed_at <= now
+                            and changed_at.astimezone(now.tzinfo).date() == now.date()
+                        )
+                    )
+                )
                 previous_day = self.days.setdefault(prior_at.date().isoformat(), {"volume": "0"})
                 previous_day["complete"] = (
                     previous_day.get("started", False)
                     and not previous_day.get("invalid", False)
-                    and not self.gap
-                    and delta == 0
+                    and continuous
                 )
+                if continuous and self.value is not None and not self.adjustment_pending:
+                    previous_day["closing"] = self.value
                 self.days[today]["complete"] = False
-                self.days[today]["started"] = not self.gap and delta == 0
+                self.days[today]["started"] = continuous
+                if not continuous:
+                    previous_day["invalid"] = self.days[today]["invalid"] = True
+            if self.value is not None:
+                self.value = str(decimal(self.value) + delta)
             self.days[today]["volume"] = str(decimal(self.days[today]["volume"]) + delta)
         self.source_last = str(current)
         self.source_at = now.isoformat()
@@ -327,8 +373,13 @@ def forecast(
         return result
     start = latest.end + timedelta(days=1)
     end = date.fromisoformat(window.planned)
-    if not start <= now.date() <= end:
+    closing = None
+    if source_configured and start <= end < now.date() and now.date().isoformat() <= window.end:
+        closing = estimate.days.get(end.isoformat(), {}).get("closing")
+    if closing is None and not start <= now.date() <= end:
         return result
+    if closing is not None:
+        result["period_closed"] = True
     result.update(period_start=start.isoformat(), period_end=end.isoformat())
     duration = (end - start).days + 1
     elapsed = (
@@ -340,16 +391,19 @@ def forecast(
     remaining = max(Decimal(0), Decimal(duration) - elapsed)
     usage = projected = None
     if source_configured:
-        avg, count = estimate.average(now.date())
-        result.update(average=str(avg) if avg is not None else None, average_days=count)
         if estimate.value is not None and not estimate.gap:
             # Physical meter identity must agree with the latest bill.
             if latest.meter == window.meter:
-                usage = decimal(estimate.value) - decimal(latest.last_reading)
+                usage = decimal(closing if closing is not None else estimate.value) - decimal(
+                    latest.last_reading
+                )
                 if usage < 0:
                     usage = None
-            if usage is not None and avg is not None:
-                projected = usage + avg * remaining
+            if usage is not None:
+                if closing is not None:
+                    projected = usage
+                elif avg is not None:
+                    projected = usage + avg * remaining
     elif result["reading"] is not None and latest.meter == window.meter:
         usage = decimal(result["reading"]) - decimal(latest.last_reading)
         if usage < 0:

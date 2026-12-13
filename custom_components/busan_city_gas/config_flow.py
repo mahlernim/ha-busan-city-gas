@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
 from .clients import create_client
-from .const import DEFAULT_OPTIONS, DOMAIN
+from .const import DEFAULT_OPTIONS, DOMAIN, PULSE_SIZES_M3
 from .gasapp import GasappClient
 from .model import Estimate, GasError, decimal
 from .portal import (
@@ -68,6 +68,26 @@ def source_schema(hass, defaults: dict) -> vol.Schema:
                 selector.SelectSelectorConfig(
                     options=candidates,
                     mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            )
+        }
+    )
+
+
+def pulse_schema(size: str = "0") -> vol.Schema:
+    """Only offer a pulse setting after a cumulative meter is selected."""
+    choices = [{"value": "0", "label": "사용 안 함 (Off)"}]
+    choices.extend(
+        {"value": step, "label": f"{int(decimal(step) * 1000):,} L ({step} m³)"}
+        for step in PULSE_SIZES_M3
+    )
+    return vol.Schema(
+        {
+            vol.Required(
+                "pulse_m3", default=size if size in PULSE_SIZES_M3 else "0"
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=choices, mode=selector.SelectSelectorMode.DROPDOWN
                 )
             )
         }
@@ -560,7 +580,9 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 source = user_input.get("source_entity", "")
                 validate_source(self.hass, source)
-                self.current["source_entity"] = source
+                self.current.update(source_entity=source, pulse_m3="0")
+                if source:
+                    return await self.async_step_pulse()
                 return await self.async_step_anchor()
             except GasError:
                 errors["base"] = "invalid_source"
@@ -569,6 +591,16 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=source_schema(self.hass, self.current),
             errors=errors,
             description_placeholders={"contract": self.selected[self.position].label},
+        )
+
+    async def async_step_pulse(self, user_input=None):
+        if user_input is not None:
+            self.current["pulse_m3"] = pulse_schema()(user_input)["pulse_m3"]
+            return await self.async_step_anchor()
+        return self.async_show_form(
+            step_id="pulse",
+            data_schema=pulse_schema(self.current["pulse_m3"]),
+            description_placeholders={"sensor": self.current["source_entity"]},
         )
 
     async def async_step_anchor(self, user_input=None):
@@ -596,7 +628,11 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         actual_at=legacy.attributes["last_actual_at"],
                         gap=False,
                     )
-                    estimate.observe(source.state, dt_util.now())
+                    estimate.observe(
+                        source.state,
+                        dt_util.now(),
+                        pulse_m3=decimal(self.current["pulse_m3"]) or None,
+                    )
                 elif "reading" in user_input:
                     estimate.calibrate(
                         user_input["reading"],
@@ -610,7 +646,12 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_reading"
         fields = {
             vol.Optional("reading"): selector.NumberSelector(
-                selector.NumberSelectorConfig(min=0, max=99999, step=0.1, mode="box")
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=99999,
+                    step=min(float(self.current["pulse_m3"]) or 0.1, 0.1),
+                    mode="box",
+                )
             )
         }
         if can_import:
@@ -752,6 +793,7 @@ class GasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class GasOptionsFlow(config_entries.OptionsFlow):
     def __init__(self):
         self.key = None
+        self._selected_source = ""
 
     async def async_step_init(self, user_input=None):
         contracts = self.config_entry.data["contracts"]
@@ -803,12 +845,33 @@ class GasOptionsFlow(config_entries.OptionsFlow):
         errors = {}
         if user_input is not None:
             try:
-                validate_source(self.hass, user_input.get("source_entity", ""))
-                return self.finish({"source_entity": user_input.get("source_entity", "")})
+                self._selected_source = user_input.get("source_entity", "")
+                validate_source(self.hass, self._selected_source)
+                if self._selected_source:
+                    return await self.async_step_pulse()
+                return self.finish({"source_entity": "", "pulse_m3": "0"})
             except GasError:
                 errors["base"] = "invalid_source"
         return self.async_show_form(
             step_id="source", data_schema=source_schema(self.hass, self.current), errors=errors
+        )
+
+    async def async_step_pulse(self, user_input=None):
+        # A replacement sensor must never inherit the old meter's resolution.
+        size = (
+            self.current["pulse_m3"]
+            if self._selected_source == self.current["source_entity"]
+            else "0"
+        )
+        schema = pulse_schema(size)
+        if user_input is not None:
+            return self.finish(
+                {"source_entity": self._selected_source, "pulse_m3": schema(user_input)["pulse_m3"]}
+            )
+        return self.async_show_form(
+            step_id="pulse",
+            data_schema=schema,
+            description_placeholders={"sensor": self._selected_source},
         )
 
     async def async_step_tariff(self, user_input=None):

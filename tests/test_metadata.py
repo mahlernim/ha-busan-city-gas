@@ -10,6 +10,13 @@ ROOT = Path(__file__).parents[1] / "custom_components" / "busan_city_gas"
 def test_manifest_and_translation_schemas():
     manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["domain"] == "busan_city_gas" and manifest["config_flow"]
+    assert (
+        "recorder" in manifest["after_dependencies"] and "recorder" not in manifest["dependencies"]
+    )
+    assert (ROOT / "BRAND_NOTICE.txt").read_bytes() == (
+        ROOT.parents[1] / "brand/NOTICE.txt"
+    ).read_bytes()
+    assert all(path.suffix == ".png" for path in (ROOT / "brand").iterdir())
     from custom_components.busan_city_gas.const import VERSION
 
     project = tomllib.loads((ROOT.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
@@ -31,6 +38,7 @@ def test_manifest_and_translation_schemas():
         "contracts",
         "tariff",
         "source",
+        "pulse",
         "anchor",
         "notifications",
         "policy",

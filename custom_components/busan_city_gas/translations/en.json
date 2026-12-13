@@ -16,6 +16,13 @@
           "contracts": "계약"
         }
       },
+      "pulse": {
+        "title": "Pulse meter correction (optional)",
+        "description": "The selected sensor is {sensor}. For a fixed pulse counter, choose the volume per pulse specified by the meter manufacturer. This corrects small rounding errors and preserves physical readings. Leave this off for continuous measurements or if the volume is unknown.",
+        "data": {
+          "pulse_m3": "Gas volume per pulse"
+        }
+      },
       "source": {
         "title": "가스 사용량 센서 연결 (선택)",
         "description": "{contract}\nESPHome 등에서 가스를 사용할 때마다 증가하는 원본 누적 센서를 선택하세요. m³ 단위이면서 누적 통계 유형인 센서만 표시합니다. 일일·월간 사용량과 기존 ‘추정 검침값’은 입력 센서가 아닙니다.\n센서가 없으면 비워두고 다음으로 진행하세요. 공식 고지서 조회만으로도 사용할 수 있습니다.",
@@ -52,7 +59,7 @@
         "data_description": {
           "recipients": "Home Assistant Companion App에 등록된 휴대폰입니다. 여러 대를 선택할 수 있습니다. 테스트 알림은 설치 후 전용 화면에서 보낼 수 있습니다.",
           "weekly_enabled": "계량기의 실제 숫자를 확인하는 알림입니다. 기본 일정은 토요일 오전 10시이며, 켜야 발송됩니다.",
-          "reminder_enabled": "포털에서 확인한 자가검침 접수 기간에 미제출 여부를 알려줍니다. 알림을 켠다고 검침값이 자동 제출되지는 않습니다.",
+          "reminder_enabled": "Busan reminders include the final day. An expired session requires manual sign-in.",
           "weekly_time": "주간 보정 알림 시각입니다.",
           "reminder_time": "자가검침 기간 중 제출 확인 알림 시각입니다."
         }
@@ -66,7 +73,7 @@
           "allow_historical_submission": "센서 없이 과거 사용량 기반 추정값 제출 허용"
         },
         "data_description": {
-          "automatic_submission": "마감일에 승인 버튼을 누르지 않아도 전송하는 데 동의합니다. 보정 알림과는 별개이며, 접수 불명확·측정 공백 시 전송하지 않습니다.",
+          "automatic_submission": "Allow submission on the last day without a tap. Busan requires a valid session. If expired at submission, sign in and approve manually. No automatic SMS requests.",
           "deadline_time": "Home Assistant 시간대를 사용합니다. 이 시각에 꺼져 있었다면 같은 마감일 안에서 복구 후 한 번 확인합니다.",
           "allow_historical_submission": "실시간 센서가 없는 경우에만 작년 사용량 기반 추정값을 제출 후보로 허용합니다. 실제 계량기 값과 다를 수 있습니다. 기본은 꺼짐입니다."
         }
@@ -190,6 +197,13 @@
           "tariff": "주택용 요금 유형·지역"
         }
       },
+      "pulse": {
+        "title": "Pulse meter correction (optional)",
+        "description": "The selected sensor is {sensor}. For a fixed pulse counter, choose the volume per pulse specified by the meter manufacturer. This corrects small rounding errors and preserves physical readings. Leave this off for continuous measurements or if the volume is unknown.",
+        "data": {
+          "pulse_m3": "Gas volume per pulse"
+        }
+      },
       "source": {
         "title": "실시간 센서 연결 (선택)",
         "description": "ESPHome 등에서 가스를 사용할 때마다 증가하는 원본 누적 센서를 선택하세요. m³ 단위이면서 누적 통계 유형인 센서만 표시합니다. 일일·월간 사용량과 기존 ‘추정 검침값’은 입력 센서가 아닙니다.\n센서가 없으면 비워두고 다음으로 진행하세요. 공식 고지서 조회만으로도 사용할 수 있습니다.\n센서를 변경하면 새 실측 기준이 필요합니다. 저장된 고지서·제출 이력은 유지됩니다.",
@@ -214,7 +228,7 @@
         "data_description": {
           "recipients": "Home Assistant Companion App에 등록된 휴대폰입니다. 여러 대를 선택할 수 있습니다. 테스트 알림은 설치 후 전용 화면에서 보낼 수 있습니다.",
           "weekly_enabled": "계량기의 실제 숫자를 확인하는 알림입니다. 기본 일정은 토요일 오전 10시이며, 켜야 발송됩니다.",
-          "reminder_enabled": "포털에서 확인한 자가검침 접수 기간에 미제출 여부를 알려줍니다. 알림을 켠다고 검침값이 자동 제출되지는 않습니다.",
+          "reminder_enabled": "Busan reminders include the final day. An expired session requires manual sign-in.",
           "weekly_time": "주간 보정 알림 시각입니다.",
           "reminder_time": "자가검침 기간 중 제출 확인 알림 시각입니다."
         }
@@ -228,7 +242,7 @@
           "allow_historical_submission": "센서 없이 과거 사용량 기반 추정값 제출 허용"
         },
         "data_description": {
-          "automatic_submission": "마감일에 승인 버튼을 누르지 않아도 전송하는 데 동의합니다. 보정 알림과는 별개이며, 접수 불명확·측정 공백 시 전송하지 않습니다.",
+          "automatic_submission": "Allow submission on the last day without a tap. Busan requires a valid session. If expired at submission, sign in and approve manually. No automatic SMS requests.",
           "deadline_time": "Home Assistant 시간대를 사용합니다. 이 시각에 꺼져 있었다면 같은 마감일 안에서 복구 후 한 번 확인합니다.",
           "allow_historical_submission": "실시간 센서가 없는 경우에만 작년 사용량 기반 추정값을 제출 후보로 허용합니다. 실제 계량기 값과 다를 수 있습니다. 기본은 꺼짐입니다."
         }
